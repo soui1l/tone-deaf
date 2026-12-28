@@ -80,6 +80,7 @@ HRESULT VideoEngine::Start(const Settings& s) {
 
 VideoEngine::~VideoEngine() = default;
 
+void (*VideoStuck)(const char* where) = nullptr;
 void VideoEngine::Stop() {
     run_ = false;
     // A stop that never ends freezes tao's recorder (hotkeys, status, settings): if it's slow, write down where it is.
@@ -88,6 +89,8 @@ void VideoEngine::Stop() {
     std::thread([phase, done] {
         for (int i = 0; i < 50 && !*done; i++) Sleep(100);
         if (!*done) Log("capture stop is slow (5 s): the capture thread is at \"%s\"", phase->load());
+        for (int i = 0; i < 100 && !*done; i++) Sleep(100);
+        if (!*done && VideoStuck) VideoStuck(phase->load());
     }).detach();
     if (th_.joinable()) th_.join();
     *phase_ = "stopping the encoder";
@@ -562,7 +565,14 @@ void VideoEngine::Loop() {
     const int64_t t0 = Now100ns();
     int64_t n = 0, last_poll = 0, fps_t = t0, fps_frames = 0, fps_presents = -1;
     bool have_frame = BlankFrames(s_);
+#ifdef TD_SELFTEST
+    const bool freeze = _wgetenv(L"TD_FREEZE") != nullptr;   // tests/freeze.ps1: stands still after 5 s
+#endif
     while (run_) {
+        beat_++;
+#ifdef TD_SELFTEST
+        while (freeze && Now100ns() - t0 > 50000000) { *phase_ = "test freeze"; Sleep(1000); }
+#endif
         *phase_ = "waiting for the next frame";
         int64_t next = t0 + n * period, now = Now100ns();
         if (next > now) {
@@ -660,7 +670,7 @@ void VideoEngine::Loop() {
     }
     CloseHandle(timer);
     *phase_ = "closing the window capture";
-    wgc_.reset();   // WinRT objects belong to this thread's apartment
+    wgc_.reset();
     *phase_ = "capture thread ended";
     CoUninitialize();
 }

@@ -293,6 +293,7 @@ RECT WindowClientCrop(HWND h, UINT cw, UINT ch);   // the part of a cw x ch wind
 // Screenshot result: full-resolution BGRA pixels of the recorded source (empty on failure).
 using ShotFn = std::function<void(std::vector<uint8_t>&& bgra, UINT w, UINT h)>;
 
+extern void (*VideoStuck)(const char* where);   // set by the recorder: a stop has waited 15 s for the capture thread. Called on another thread
 class VideoEngine {
 public:
     ~VideoEngine();
@@ -300,6 +301,8 @@ public:
     void Stop();
     void ForceKeyframe() { want_key_ = true; }       // next frame becomes a keyframe (file recording start/resume)
     void RequestScreenshot(ShotFn done);             // answered on the capture thread with the next source frame
+    int64_t Beat() const { return beat_; }           // goes up with every turn of the capture thread, also while nothing is recorded
+    const char* Phase() const { return *phase_; }    // what it's doing
     void SetPaused(bool p) { paused_ = p; }          // privacy/inactivity pause: frames stop going to the encoder
     void SetInputStyle(const InputStyle& st) { if (iv_) InputVizStyle(iv_.get(), st); }  // live: no restart
     Track track{2 << 20};
@@ -331,6 +334,7 @@ private:
     // window capture
     void PollWindow();
     std::unique_ptr<WinCap, WinCapDeleter> wgc_;
+    std::atomic<int64_t> beat_{0};
     std::unique_ptr<InputViz, InputVizDeleter> iv_;
     Proc win_;
     UINT win_w_ = 0, win_h_ = 0, crop_w_ = 0, crop_h_ = 0;

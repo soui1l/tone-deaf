@@ -8,6 +8,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <psapi.h>
+#include <future>
 
 namespace WGC = ABI::Windows::Graphics::Capture;
 namespace WD3D = ABI::Windows::Graphics::DirectX::Direct3D11;
@@ -37,10 +38,20 @@ struct WinCap {
     }
 };
 
-void WinCapDeleter::operator()(WinCap* w) const { delete w; }
+// Starting and ending a capture are calls to another part of Windows, and its answer can stay away for good: once, when the captured program
+// closed, the whole recorder stood still for hours, waiting for Close(). So both happen on a thread of their own, and nothing waits for them.
+#ifdef TD_SELFTEST
+std::atomic<bool> g_capture_stall{false};   // the self-test: Windows doesn't answer while it's on
+static void Stall() { while (g_capture_stall) Sleep(20); }
+#else
+static void Stall() {}
+#endif
+void WinCapDeleter::operator()(WinCap* w) const {
+    std::thread([w] { Stall(); delete w; }).detach();
+}
 
-WinCap* StartWindowCapture(ID3D11Device* dev, HWND hwnd) {
-    auto w = std::make_unique<WinCap>();
+static WinCap* Begin(ID3D11Device* dev, HWND hwnd) {
+    std::unique_ptr<WinCap, WinCapDeleter> w(new WinCap);
     w->hwnd = hwnd;
     ComPtr<IGraphicsCaptureItemInterop> interop;
     HRESULT hr = Factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", interop.GetAddressOf());
@@ -61,6 +72,24 @@ WinCap* StartWindowCapture(ID3D11Device* dev, HWND hwnd) {
     if (FAILED(hr)) { Log("window capture: StartCapture 0x%08lx", (unsigned long)hr); return nullptr; }
     Log("window capture: started (%d x %d)", w->size.Width, w->size.Height);
     return w.release();
+}
+WinCap* StartWindowCapture(ID3D11Device* dev, HWND hwnd) {
+    static std::atomic<bool> waiting{false};   // an earlier start still has no answer: another one wouldn't get one either
+    if (waiting.exchange(true)) return nullptr;
+    static const HRESULT com = [] { CO_MTA_USAGE_COOKIE c; return CoIncrementMTAUsage(&c); }();   // COM's shared apartment, where all this lives, stays for good: these threads may outlive the capture thread
+    (void)com;
+    using Cap = std::unique_ptr<WinCap, WinCapDeleter>;
+    std::packaged_task<Cap()> ask([d = ComPtr<ID3D11Device>(dev), hwnd] {
+        Stall();
+        Cap w(Begin(d.Get(), hwnd));
+        waiting = false;
+        return w;
+    });
+    auto got = ask.get_future();
+    std::thread(std::move(ask)).detach();
+    if (got.wait_for(std::chrono::seconds(2)) == std::future_status::ready) return got.get().release();
+    Log("window capture: no answer from Windows in 2 s, recording the display");   // if it comes later, that capture is closed again
+    return nullptr;
 }
 
 // Newest frame since the last call (nullptr if none). *cw/*ch: the window content size inside the texture.

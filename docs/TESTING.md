@@ -32,6 +32,9 @@ screen (empty frames); the display number just picks the graphics card. On a lap
 never touch NVIDIA's encoder: run `--selftest-encoder 100 1 h264` in a few copies at once after changing how the encoder starts or stops.
 Exit code 0 and `encoder test: PASS` in tone-deaf.log = no crash and no stop over a second.
 
+`tests\freeze.ps1` makes the capture stand still on purpose, in a test copy of its own: a fresh recorder has to take over, once, and closing has to
+work. It records display 2 for about 45 seconds.
+
 `--selftest-library <out.txt>` runs only the folder and auto-delete checks, on files it makes in a temporary folder. It
 records nothing and takes a second, so it's fine while a game runs.
 

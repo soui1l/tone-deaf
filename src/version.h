@@ -12,6 +12,6 @@
 #else
 #define TD_NAME        "tone deaf"
 #define TD_FILE        "tone-deaf"
-#define TD_VERSION     0,3,22,0
-#define TD_VERSION_STR "0.3.22"
+#define TD_VERSION     0,3,23,0
+#define TD_VERSION_STR "0.3.23"
 #endif

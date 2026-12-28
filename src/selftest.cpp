@@ -391,6 +391,32 @@ int SelfTest(App& a, const std::wstring& out) {
             CloseHandle(p2.hProcess); CloseHandle(p2.hThread);
         }
         check(fell_back, "window capture: when the program exits, recording carries on from the display", (double)more);
+        // the same, but Windows never answers when the capture is ended, and then when one is started: nothing may wait for it
+        extern std::atomic<bool> g_capture_stall;
+        PROCESS_INFORMATION p3{}, p4{}; double stop_ms = -1, start_ms = -1; int64_t after_end = 0, no_start = 0; bool seen = false, none = false;
+        auto window = [&](PROCESS_INFORMATION& p) { if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &s2, &p)) return false; for (int i = 0; i < 50 && !FindProgramWindow(L"tao_testwin.exe"); i++) Sleep(100); return true; };
+        auto end = [](PROCESS_INFORMATION& p) { if (p.hProcess) { TerminateProcess(p.hProcess, 0); WaitForSingleObject(p.hProcess, 3000); CloseHandle(p.hProcess); CloseHandle(p.hThread); } };
+        auto frames = [&] { int64_t f = a.video.stats.frames; Sleep(1000); return a.video.stats.frames - f; };
+        auto stop = [&] { int64_t t = Now100ns(); a.StopEngine(); return (Now100ns() - t) / 1e4; };
+        Settings keep = a.s;
+        if (window(p3)) {
+            a.StopEngine(); a.s.source = L"window"; a.s.window = L"tao_testwin.exe";
+            if (SUCCEEDED(a.StartEngine())) {
+                for (int i = 0; i < 40 && !a.video.stats.window; i++) Sleep(100);
+                seen = a.video.stats.window;
+                g_capture_stall = true;
+                end(p3); Sleep(2500);
+                after_end = frames(); stop_ms = stop();
+            }
+        }
+        if (window(p4)) {   // still no answer
+            if (SUCCEEDED(a.StartEngine())) { Sleep(3000); none = !a.video.stats.window; no_start = frames(); start_ms = stop(); }
+            end(p4);
+        }
+        g_capture_stall = false;
+        check(seen && after_end > 20 && stop_ms >= 0 && stop_ms < 3000, "window capture: Windows doesn't answer when it ends: recording carries on, and stopping doesn't hang (ms)", stop_ms);
+        check(none && no_start > 20 && start_ms >= 0 && start_ms < 3000, "window capture: Windows doesn't answer when it starts: the display is recorded, and stopping doesn't hang (ms)", start_ms);
+        a.s = keep; a.StartEngine();
         Sleep(300); DeleteFileW(exe.c_str());
     }
 

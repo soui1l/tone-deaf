@@ -109,6 +109,34 @@ std::wstring ToneDeafDir() { return g_dir; }
 
 // ---------------------------------------------------------------- engine
 
+// The capture thread stands still inside Windows or the graphics driver, and nothing can end it from outside. So a fresh recorder takes over,
+// but not twice within 10 minutes: where it happens every time, a restart doesn't help and the user should know.
+static std::atomic<bool> g_leaving{false};   // tone deaf is closing anyway
+static bool g_took_over = false;             // this recorder is such a fresh one ("--minimized --after <pid>")
+static const ULONGLONG g_started = GetTickCount64();
+static void TakeOver(const char* where) {
+    static std::atomic<bool> once{false};
+    if (!g_leaving) {
+        if (once.exchange(true)) return;
+        Log("recording stands still, the capture thread is at \"%s\"", where);
+        if (g_took_over && GetTickCount64() - g_started < 600000) return g_app->Notify(L"Recording has stopped", L"tone deaf keeps getting stuck. Restarting the PC usually helps.");
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --minimized --after " + std::to_wstring(GetCurrentProcessId());
+        STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, g_dir.c_str(), &si, &pi)) { Log("couldn't start again (%lu)", GetLastError()); return g_app->Notify(L"Recording has stopped", L"Close tone deaf and open it again."); }
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    Library::Get().Flush();
+    Shell_NotifyIconW(NIM_DELETE, &g_app->nid);
+    TerminateProcess(GetCurrentProcess(), 0);   // a normal exit would wait for that thread
+}
+static void WatchCapture(App& a) {   // once a second
+    static int64_t last = -1; static int still = 0;
+    const int64_t beat = a.video.Beat();
+    still = a.engine_on && beat == last ? still + 1 : 0; last = beat;
+    if (still == 10) TakeOver(a.video.Phase());
+}
+
 Settings App::Effective() const {
     Settings e = s;
     for (auto& g : s.profiles) {
@@ -538,6 +566,7 @@ static LRESULT CALLBACK AppProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w == 4) { KillTimer(h, 4); TrimMemory(); return 0; }
         if (w == 1) {
+            WatchCapture(a);
             a.SamplePerf();
             static int n = 0;
             if (++n % 60 == 0 && !a.perf.empty()) {
@@ -563,7 +592,7 @@ static LRESULT CALLBACK AppProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 3) LinkPublish(a);   // the window process is open: 10x a second
         return 0;
     case WM_QUERYENDSESSION: return TRUE;
-    case WM_ENDSESSION: if (w) { a.StopRecording(false); a.StopEngine(); } return 0;   // Windows shutting down: finish the file
+    case WM_ENDSESSION: if (w) { g_leaving = true; a.StopRecording(false); a.StopEngine(); } return 0;   // Windows shutting down: finish the file
     case WM_DESTROY:
         CloseMainWindow();
         OverlayDestroy();
@@ -688,6 +717,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 #endif
     HANDLE single = nullptr;
     if (interactive) {
+        if (argc > 3 && !wcscmp(argv[2], L"--after")) {   // the one that got stuck (TakeOver) is still closing
+            g_took_over = true;
+            if (HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, wcstoul(argv[3], nullptr, 10))) { WaitForSingleObject(p, 15000); CloseHandle(p); }
+        }
         single = CreateMutexW(nullptr, TRUE, (L"Local\\" + copy).c_str());
         if (GetLastError() == ERROR_ALREADY_EXISTS) {  // already running: bring its window up instead
             if (HWND other = FindWindowW(L"TAO", inst_name)) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(other, kShowMsg, 0, 0); }
@@ -779,6 +812,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     app.hwnd = CreateWindowExW(0, L"TAO", inst_name, WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     ChangeWindowMessageFilterEx(app.hwnd, kShowMsg, MSGFLT_ALLOW, nullptr);
     app.tray = true;
+    VideoStuck = TakeOver;
     LinkInit(inst_name, true);
     AddTray(app);
     if (app.s.replay && FAILED(app.StartEngine())) app.Notify(L"tone deaf could not start recording", app.engine_error);
@@ -788,10 +822,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetTimer(app.hwnd, 1, 1000, nullptr);
     LinkPublish(app);
     if (mode != L"--minimized" && (first_run || !app.s.start_minimized)) OpenMainWindow(first_run ? 0 : -1);
+    else if (g_took_over) app.Notify(L"Recording again", L"Recording got stuck, so tone deaf restarted itself. What happened before this moment can't be saved any more.");
     else app.Notify(L"tone deaf is running", app.s.replay ? L"Press " + app.s.Hotkey(L"save") + L" to save the last " + std::to_wstring(app.s.seconds) + L" seconds."
                                                     : L"Open tone deaf from the tray icon.");
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    g_leaving = true;
     app.StopEngine();
     Library::Get().Flush();
     MFShutdown();
