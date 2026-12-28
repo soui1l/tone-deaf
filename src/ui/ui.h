@@ -25,6 +25,7 @@ int64_t NowMs();
 struct Color { float r = 0, g = 0, b = 0, a = 1; };
 constexpr Color Hex(uint32_t rgb, float a = 1) { return {((rgb >> 16) & 255) / 255.f, ((rgb >> 8) & 255) / 255.f, (rgb & 255) / 255.f, a}; }
 Color Mix(Color a, Color b, float t);
+Color OnColor(Color c);   // text on an accent fill: dark on light accents (lime, bone), white otherwise
 inline Color Alpha(Color c, float a) { c.a *= a; return c; }
 
 struct Rect {
@@ -140,6 +141,9 @@ public:
     bool Hover(Rect r) const;            // mouse inside r and inside the current clip, not covered by a popup/modal
     bool Clicked(Rect r) const { return pressed && Hover(r); }
     float Anim(uint64_t id, float target, float speed = 14);  // smooth approach; requests frames until settled
+    void Glide(uint64_t id, float* a, float* b);   // the two ends of a marker on their way to a new place: the front one moves first, the back one catches up
+    void PushGrow(float x, float y, float k);      // until PopGrow: drawing grows out of this point and fades in, k 0..1 (no PushOffset inside)
+    void PopGrow();
     uint64_t hot = 0, active = 0, focus = 0;
     bool block_input = false;            // a modal is open: widgets ignore the mouse
     bool hand = false;                   // a clickable thing is under the mouse: hand cursor
@@ -159,8 +163,8 @@ public:
     void Meter(Rect r, float level, float peak);          // audio level meter, 0..1
     void Progress(Rect r, float v);
     // ---- modal confirm dialog: draw with Modal(); true while open ----
-    struct ModalBox { std::wstring title, text, ok = L"OK", cancel = L"Cancel"; bool danger = false; std::function<void()> on_ok; };
-    void ShowModal(ModalBox m) { modal_ = std::move(m); modal_open_ = true; modal_t0_ = NowMs(); }
+    struct ModalBox { std::wstring title, text, ok = L"OK", cancel = L"Cancel"; bool danger = false; std::function<void()> on_ok; bool hold = false; };   // hold: can't be undone, so the button has to be held down
+    void ShowModal(ModalBox m) { modal_ = std::move(m); modal_open_ = true; modal_t0_ = NowMs(); modal_hold_ = 0; modal_press_ = false; }
     bool ModalOpen() const { return modal_open_; }
     void FocusEnd(uint64_t id) { focus = id; caret_ = (size_t)-1; }   // focus a text box with the caret after its text
 
@@ -197,14 +201,15 @@ private:
     std::vector<std::pair<float, float>> offsets_;
     float ox_ = 0, oy_ = 0;               // current total offset
     // popup (dropdown list)
-    struct Popup { uint64_t id = 0; Rect r; std::vector<std::wstring> items; int sel = -1, result = -1; bool open = false; int64_t t0 = 0; } popup_;
+    struct Popup { uint64_t id = 0; Rect r; std::vector<std::wstring> items; int sel = -1, result = -1; bool open = false; int64_t t0 = 0; float ox = 0, oy = 0; } popup_;   // ox, oy: where it grows from
     std::wstring tip_, shown_tip_;
     float tip_x_ = 0, tip_y_ = 0;
     int64_t tip_since_ = 0;
     struct ToastMsg { std::wstring text; bool error; int64_t until, t0; };
     std::vector<ToastMsg> toasts_;
     ModalBox modal_;
-    bool modal_open_ = false;
+    bool modal_open_ = false, modal_press_ = false, grow_ = false;
+    float modal_hold_ = 0;         // how far a hold button has filled, 0..1
     // text input state
     size_t caret_ = 0;
     std::wstring edit_;            // a "save on Enter" text box's text while it has focus (callers pass a fresh copy each frame)

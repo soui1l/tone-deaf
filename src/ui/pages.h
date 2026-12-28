@@ -17,7 +17,7 @@ const NavItem* Nav();             // kPageCount entries
 struct Ctx {
     Ui& u;
     App& a;
-    Rect r;                       // the page's area (right of the sidebar)
+    Rect r;                       // the page's area (under the top bar)
     Settings& d;                  // working copy of the settings this page edits
 };
 
@@ -39,6 +39,7 @@ void Pill(Ui& u, Rect r, const std::wstring& text, Color c);
 void Spark(Ui& u, Rect r, const std::vector<float>& v, Color c, float max_v = 0);
 ID2D1Bitmap* Thumb(Ui& u, const std::wstring& clip_path);
 ID2D1Bitmap* ImageFile(Ui& u, const std::wstring& path);  // a picture file (cached until the window closes)  // cached thumbnail (nullptr until it exists)
+void ThumbCard(Ui& u, Rect t, const std::wstring& clip_path, wchar_t glyph, float radius, float zoom = 0);   // a clip's picture, or a shimmer until it exists
 void ColorPickerOpen(Ui& u, std::wstring* hex);   // colour popover at the mouse (src/ui/colorpick.cpp)
 bool ColorPicker(Ui& u);                                    // draw it after the page; true when the colour changed this frame
 void ColorPickerClose(Ui& u);
@@ -84,7 +85,7 @@ void PreviewClose();
 bool PreviewIsOpen();
 void PreviewDraw(Ui& u);
 void GamesRelease();
-ID2D1Bitmap* ExeIcon(Ui& u, const std::wstring& path);   // a program's icon (Games page, sidebar)
+ID2D1Bitmap* ExeIcon(Ui& u, const std::wstring& path);   // a program's icon (Games page, top bar)
 void PerfRelease();
 bool Alive(Ui& u);                          // animate ambient things: the window is in front and Motion is not Off
 int64_t PageEnteredMs();                     // when the current page came on screen (entrance animations)
@@ -92,5 +93,6 @@ bool ExportRunning();
 void TitleText(Ui& u, Rect r, const std::wstring& text, Font f, Color c, uint64_t key, float k = 1);   // a title in the ASCII theme's style (window.cpp); k < 1: still decoding
 void CopyText(HWND owner, const std::wstring& s);   // text on the clipboard (src/ui/colorpick.cpp)
 void SettingsOwnerPreview(bool on);           // test mode: show the owner-only settings rows
+void EditorExportPreview(bool on);            // test mode: as if an export were at 42%
 void EditorSetTab(int tab);                   // test mode                           // stop querying GPU counters
 }  // namespace page

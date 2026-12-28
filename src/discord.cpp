@@ -61,11 +61,10 @@ struct Pipe {
 // the clips it posts are the ones on this PC. Remembered in cache\discord-users.txt for when Discord is closed.
 std::mutex g_um;
 std::vector<std::string> g_users;
-bool g_users_loaded = false;
-std::wstring UsersFile() { return ExeDir() + L"\\cache\\discord-users.txt"; }
-void LoadUsers() {   // under g_um
-    if (g_users_loaded) return;
-    g_users_loaded = true;
+std::atomic<bool> g_elsewhere{false};   // the recorder shows the status right now (this is paint)
+std::wstring UsersFile() { return ToneDeafDir() + L"\\cache\\discord-users.txt"; }
+void LoadUsers() {   // under g_um. Read each time: the recorder and paint both write it
+    g_users.clear();
     if (FILE* f = _wfopen(UsersFile().c_str(), L"r")) {
         char line[64];
         while (fgets(line, sizeof line, f)) { std::string id; for (char* c = line; *c >= '0' && *c <= '9'; c++) id += *c; if (id.size() >= 5) g_users.push_back(id); }
@@ -83,7 +82,7 @@ void LearnUser(const std::string& ready) {
     if (!g_users.empty() && g_users.back() == id) return;
     std::erase(g_users, id);
     g_users.push_back(id);   // the latest is last
-    CreateDirectoryW((ExeDir() + L"\\cache").c_str(), nullptr);
+    CreateDirectoryW((ToneDeafDir() + L"\\cache").c_str(), nullptr);
     if (FILE* f = _wfopen(UsersFile().c_str(), L"w")) { for (auto& u : g_users) fprintf(f, "%s\n", u.c_str()); fclose(f); }
     Log("discord: learned this PC's Discord account");
 }
@@ -147,11 +146,13 @@ void DiscordUpdate(const DiscordState& s) {
     G().cv.notify_one();
 }
 
+void DiscordStatusElsewhere(bool on) { g_elsewhere = on; }
 const char* DiscordAppId() { return kAppId; }
 
 std::vector<std::string> DiscordLocalUsers() { std::lock_guard<std::mutex> l(g_um); LoadUsers(); return g_users; }
 
 bool DiscordProbeUser() {   // a quick handshake just to see who's signed in (for when the profile status is off)
+    if (g_elsewhere) return false;   // the recorder's status connection learns it
     { std::lock_guard<std::mutex> l(G().m); if (G().started && G().want.on) return false; }   // the status connection learns it
     static std::atomic<int64_t> next{0}; static std::atomic<bool> ok{false};   // Discord lets the third one in a row wait 30 s: until then, the last answer
     int64_t due = next, now = GetTickCount64();

@@ -122,8 +122,7 @@ void Picker(Ctx& c, Rect area) {
         Rect t{x + (i % cols) * (tw + 16), y + (i / cols) * (th + 56), tw, th};
         bool hv = u.Hover({t.x, t.y, t.w, t.h + 48});
         if (hv) u.hand = true;
-        u.Fill(t, u.th.card2, 10);
-        if (ID2D1Bitmap* b = Thumb(u, cl.path)) u.Image(t, b, 1, true, 10); else u.Icon(t, icon::Video, u.th.faint, kIconBig);
+        ThumbCard(u, t, cl.path, icon::Video, 10);
         if (hv) u.Stroke(t, u.th.accent, 10, 2);
         if (cl.duration > 0) Pill(u, {t.R() - 58, t.B() - 28, 50, 20}, FormatDuration(cl.duration), Hex(0xFFFFFF));
         u.Text({t.x, t.B() + 6, t.w, 20}, cl.Name(), kSmallBold, u.th.text);
@@ -142,6 +141,7 @@ void EditorOpen(const std::wstring& clip) { Load(clip); g_picking = false; }
 // Leaving the editor (or closing the window): its video decoder is 100 MB or more. Coming back picks up where it was, paused.
 void EditorRelease() { if (g_player.Running()) g_left_at = g_player.Time(); g_player.Close(); g_ba.Reset(); g_bb.Reset(); g_film.clear(); }
 void EditorSetTab(int tab) { g_tab = tab; }
+void EditorExportPreview(bool on) { g_job.reset(); if (on) { g_job = std::make_shared<ExportJob>(); g_job->name = L"clip (edit).mp4"; g_job->progress = 0.42f; } }
 bool ExportRunning() { return g_job && !g_job->done; }
 
 void Editor(Ctx& c) {
@@ -211,7 +211,7 @@ void Editor(Ctx& c) {
         Rect sb{bx - 150, y, 150, 36};
         bool hv = u.Hover(sb) && !busy;
         if (hv) u.hand = true;
-        Color ac = u.th.accent, ink = 0.2126f * ac.r + 0.7152f * ac.g + 0.0722f * ac.b > 0.6f ? Hex(0x0A0B0D) : Hex(0xFFFFFF);   // the one accent colour
+        Color ac = u.th.accent, ink = OnColor(ac);   // the one accent colour
         u.Fill(sb, busy ? Alpha(ac, 0.5f) : hv ? Mix(ac, Hex(0xFFFFFF), 0.12f) : ac, 10);
         u.Icon({sb.x + 12, sb.y, 22, sb.h}, icon::Save, ink, kIconSmall);
         u.Text({sb.x + 40, sb.y, sb.w - 46, sb.h}, busy && g_saving ? L"Saving " + std::to_wstring((int)(g_job->progress * 100)) + L"%" : L"Save edits", kBodyBold, ink);
@@ -629,7 +629,22 @@ void Editor(Ctx& c) {
         label(L"WHAT TO EXPORT");
         u.Segmented(Ui::Id(L"ed-xr"), {px, py, pw, 36}, {L"Everything", L"Selected part"}, &g_xrange); py += 46;
         bool busy = g_job && !g_job->done;
-        if (u.Button(Ui::Id(L"ed-xgo"), {px, py, pw, 40}, busy ? L"Exporting..." : L"Export video", icon::Export, true, !busy)) {
+        float m = u.Anim(Ui::Id(L"ed-xturn"), busy ? 1.f : 0.f, 10);
+        if (m > 0) {   // the button turns into the progress bar, and back when the export ends
+            Rect b{px, py + 16 * m, pw - 90 * m, 40 - 32 * m};
+            float rad = 8 - 4 * m;
+            u.Fill(b, busy || !g_job || g_job->failed ? Mix(u.th.accent, u.th.card2, m) : u.th.accent, rad);   // done: the full bar grows back into the button
+            if (busy) { u.PushClip({b.x, b.y, b.w * std::clamp((float)g_job->progress, 0.f, 1.f), b.h}); u.Fill(b, u.th.accent, rad); u.PopClip(); u.RequestFrame(200); }
+            if (m < 0.5f) {   // the label, where the button has it
+                Color ink = Alpha(OnColor(u.th.accent), 1 - 2 * m);
+                float lx = px + (pw - u.TextWidth(L"Export video", kBodyBold) - 22) / 2;
+                u.Icon({lx, py, 18, 40}, icon::Export, ink, kIconSmall); u.Text({lx + 22, py, pw, 40}, L"Export video", kBodyBold, ink);
+            }
+            if (busy && m > 0.5f) {
+                u.Text({px + pw - 84, py, 40, 40}, std::to_wstring((int)(g_job->progress * 100)) + L"%", kSmall, Alpha(u.th.sub, 2 * m - 1), kRight);
+                if (u.IconButton(Ui::Id(L"ed-xcancel"), {px + pw - 36, py + 4, 32, 32}, icon::Close, L"Cancel")) g_job->cancel = true;
+            }
+        } else if (u.Button(Ui::Id(L"ed-xgo"), {px, py, pw, 40}, L"Export video", icon::Export, true)) {
             std::wstring base = g_key.substr(0, g_key.find_last_of(L'.'));
             std::wstring out = PickSaveFile(nullptr, base + L" (edit).mp4", L"MP4 video", L"*.mp4");
             if (!out.empty()) {
@@ -650,13 +665,8 @@ void Editor(Ctx& c) {
         py += 52;
         if (g_job) {
             u.Text({px, py, pw, 20}, g_job->name, kSmallBold, u.th.text); py += 24;
-            if (!g_job->done) {
-                u.RequestFrame(200);
-                u.Progress({px, py + 6, pw - 90, 8}, g_job->progress);
-                u.Text({px + pw - 84, py, 40, 20}, std::to_wstring((int)(g_job->progress * 100)) + L"%", kSmall, u.th.sub, kRight);
-                if (u.IconButton(Ui::Id(L"ed-xcancel"), {px + pw - 36, py - 6, 32, 32}, icon::Close, L"Cancel")) g_job->cancel = true;
-                py += 32;
-            } else if (g_job->failed) { u.Text({px, py, pw, 20}, g_job->error, kSmall, u.th.danger); py += 28; }
+            if (!g_job->done) {}   // the bar above shows it
+            else if (g_job->failed) { u.Text({px, py, pw, 20}, g_job->error, kSmall, u.th.danger); py += 28; }
             else {
                 u.Text({px, py, pw, 20}, L"Done.", kSmall, u.th.ok); py += 26;
                 if (u.Button(Ui::Id(L"ed-xshow"), {px, py, pw / 2 - 4, 34}, L"Show file", icon::Folder)) ShowInFolder(g_job->path);

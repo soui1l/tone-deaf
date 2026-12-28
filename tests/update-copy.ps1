@@ -6,7 +6,7 @@ Set-Location (Split-Path $PSScriptRoot)
 . .\tools\env.ps1
 $t = "$PWD\build\update-test"; Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$t\src", "$t\assets", "$t\build", "$t\my copy" | Out-Null
-Copy-Item src\setup.cpp, src\setup.rc, src\setup.manifest, src\version.h "$t\src"; Copy-Item assets\tone-deaf.ico "$t\assets"
+Copy-Item src\setup.cpp, src\setup.rc, src\setup.manifest, src\version.h, src\common.h, src\hook_shared.h "$t\src"; Copy-Item assets\tone-deaf.ico "$t\assets"
 # the stand-in: writes "<name>.txt" next to itself, then stays open for the given time
 [IO.File]::WriteAllText("$t\stub.cpp", '#include <windows.h>
 #include <string>

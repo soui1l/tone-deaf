@@ -79,7 +79,7 @@ public:
     HWND hwnd = nullptr;
     NOTIFYICONDATAW nid{};
     std::wstring last_clip, current_game, current_game_exe, engine_error;
-    std::wstring bot_status;                // window process: the clip bot's status, from the recorder
+    std::wstring bot_status;                // window process: paint's status (or that of /post on everyone else's PC), from the recorder
     std::atomic<DWORD> current_game_pid{0};
     std::atomic<bool> saving{false};
     bool engine_on = false, mic_muted = false, ptt_down = false, overlay_visible = true, replay_paused = false;
@@ -116,6 +116,8 @@ public:
 };
 App& TheApp();
 bool AppReady();   // the tray window exists (false in headless test modes)
+bool PaintHere();  // paint, the clip bot, is installed next door: this is its owner's PC
+std::wstring PaintIni();
 
 // images (src/image.cpp)
 HRESULT SaveImage(const std::wstring& path, const uint8_t* bgra, UINT w, UINT h, UINT stride, bool jpeg, UINT max_w = 0);
@@ -125,8 +127,9 @@ int RecoverRecordings(const std::wstring& dir);
 // black, rounded popup menu (src/menu.cpp): returns the chosen id, 0 if dismissed
 struct MenuItem { int id = 0; std::wstring text; wchar_t glyph = 0; std::wstring right; bool separator = false, danger = false, disabled = false; };
 int PopupMenu(const std::vector<MenuItem>& items, POINT at);
-void PopupMenuImage(const std::vector<MenuItem>& items, const std::wstring& png);   // test mode: the menu as a picture
+void PopupMenuImage(const std::vector<MenuItem>& items, const std::wstring& png, float grow = 1);   // test mode: the menu as a picture (grow < 1: still opening)
 // UI window (src/ui/window.cpp)
+constexpr int kSettingsAt = 100;   // for OpenMainWindow: Settings, plus the number of its tab
 void OpenMainWindow(int page = -1);
 bool MainWindowOpen();
 bool MainWindowInFront();   // open, and tone deaf is the app in front

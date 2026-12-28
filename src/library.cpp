@@ -98,6 +98,12 @@ void Library::Open(const std::wstring& exe_dir, const Settings& s) {
     Rescan();
 }
 
+void Library::Read(const std::wstring& dir, const std::wstring& clips) {
+    db_ = dir + L"\\library.db"; clips_root = clips;
+    media = false; suspended = true;   // no worker, no scan, and Flush does nothing
+    Load();
+}
+
 void Library::SetRoots(const std::wstring& clips, const std::wstring& shots) {
     { std::lock_guard<std::mutex> l(m_); clips_root = clips; shots_root = shots; }
     Rescan();

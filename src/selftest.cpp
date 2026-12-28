@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <mmsystem.h>
+#include <psapi.h>
 #include <dwmapi.h>
 #include <cstdio>
 
@@ -134,6 +135,29 @@ int LibraryTest(const std::wstring& out) {
     fprintf(f, "%s\n", fails ? "FAILED" : "ALL PASSED");
     fclose(f);
     return fails ? 1 : 0;
+}
+
+// The encoder restarted many times, the way it is when a game starts: --selftest-encoder <restarts> [display] [codec]. The display only decides
+// which graphics card's encoder is tested (on a laptop each may have its own): the frames are empty, no screen is captured.
+int EncoderTest(App& a, int restarts, int display, const std::wstring& codec) {
+    Settings s = a.s;
+    s.source = L"blank"; s.monitor = display; s.width = 1920; s.height = 1080; s.fps = 90; s.video_kbps = 34000; s.codec = codec; s.encoder = L"auto"; s.games.clear();
+    srand(GetCurrentProcessId());
+    int64_t slow = 0, sum = 0, frames = 0;
+    for (int i = 1; i <= restarts; i++) {
+        VideoEngine v;
+        if (HRESULT hr = v.Start(s); FAILED(hr)) { Log("encoder test: start %d failed 0x%08lx", i, (unsigned long)hr); return 1; }
+        Sleep(30 + rand() % 400);
+        int64_t t = Now100ns();
+        v.Stop();
+        t = (Now100ns() - t) / 10000; slow = std::max(slow, t); sum += t; frames += v.stats.encoded;
+        PROCESS_MEMORY_COUNTERS_EX m{sizeof m}; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&m, sizeof m);
+        if (i % 10 == 0) Log("encoder test: %d restarts, %lld frames, stop %lld ms on average, %lld ms at most, %llu MB", i, (long long)frames, (long long)(sum / i), (long long)slow, (unsigned long long)m.PrivateUsage >> 20);
+    }
+    Sleep(1000);   // the crash comes a moment after the stop
+    bool ok = frames && slow < 1000;   // a slow stop is a gap in the replay
+    Log("encoder test: %s", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
 }
 
 int SelfTest(App& a, const std::wstring& out) {
@@ -432,10 +456,10 @@ int SelfTest(App& a, const std::wstring& out) {
         bool p3 = !BotParse(L"hello ,p x", &bc) && !BotParse(L",pizza time", &bc) && !BotParse(L",", &bc);
         check(p1 && p2 && p3, "clip bot: reads ,p and ,list and ignores other messages", 0);
         std::wstring vn, vt, vp;
-        bool v1 = BotParse(L",val profile \"sai nara#demon\"", &bc) && bc.name == L"val" && !BotParse(L",help", &bc) && !BotParse(L",last", &bc);
+        bool v1 = BotParse(L",val profile \"sai nara#demon\"", &bc) && bc.name == L"val" && BotParse(L",help", &bc) && bc.name == L"cmds" && !BotParse(L",last", &bc);
         bool v2 = BotValId(L"profile \u201csai nara#demon\u201d", &vn, &vt, &vp) && vn == L"sai nara" && vt == L"demon" && vp == L"profile" && BotValId(L"match a b#1", &vn, &vt, &vp) && vp == L"match" && vn == L"a b";
         bool v3 = BotValId(L"\"a#b#1\"", &vn, &vt, &vp) && vn == L"a#b" && vt == L"1" && vp.empty() && !BotValId(L"profile nobody", &vn, &vt, &vp);
-        check(v1 && v2 && v3, "clip bot: reads ,val and Riot IDs (quotes, spaces, profile); ,help and ,last are gone", 0);
+        check(v1 && v2 && v3, "clip bot: reads ,val and Riot IDs (quotes, spaces, profile); ,help is ,cmds and ,last is gone", 0);
         std::string vm = R"({"metadata":{"map":"Bind","mode":"Competitive","rounds_played":19,"game_start":1766300000},"rounds":[{"x":"]}\"["}],"kills":[[1,{"a":[]}]],)"
                          R"("players":{"all_players":[{"puuid":"me","team":"Red","character":"Reyna","damage_made":2812,"stats":{"score":4408,"kills":17,"deaths":8,"assists":3,"headshots":16,"bodyshots":30,"legshots":4}}]},)"
                          R"("teams":{"red":{"has_won":true,"rounds_won":13,"rounds_lost":6},"blue":{"has_won":false,"rounds_won":6,"rounds_lost":13}}})";
@@ -447,9 +471,9 @@ int SelfTest(App& a, const std::wstring& out) {
               dl(L"[U:1:100000000]", L"100000000", L"") && dl(L"https://statlocker.gg/profile/100000000", L"100000000", L"") && !BotDlId(L" ", &vn, &vp) && !BotDlId(L"profile", &vn, &vp),
               "clip bot: reads ,dl with a Steam name, ID or profile link", 0);
         auto ow = [&](const wchar_t* in, const wchar_t* w, const wchar_t* v) { return BotOwId(in, &vn, &vp) && vn == w && vp == v; };
-        check(BotParse(L",ow comp Name#1234", &bc) && bc.name == L"ow" && ow(L"comp Name#1234", L"Name#1234", L"comp") && ow(L"Name#1234", L"Name#1234", L"") && ow(L"heroes \"Some One\"", L"Some One", L"heroes") &&
+        check(ow(L"comp Name#1234", L"Name#1234", L"comp") && ow(L"Name#1234", L"Name#1234", L"") && ow(L"heroes \"Some One\"", L"Some One", L"heroes") &&
               ow(L"profile https://steamcommunity.com/id/some_name/", L"id/some_name", L"profile") && ow(L"match", L"match", L"") && dl(L"comp x", L"comp x", L"") && !BotOwId(L"comp", &vn, &vp),
-              "clip bot: reads ,ow with a BattleTag, Steam name or profile link", 0);
+              "clip bot: reads a BattleTag, Steam name or profile link (,ow, which is archived: bot_overwatch.h)", 0);
         std::string dh = R"([{"match_id":1,"hero_id":13,"start_time":1766200000,"game_mode":1,"match_mode":1,"player_team":0,"player_kills":1,"player_deaths":2,"player_assists":3,"net_worth":900,"match_duration_s":60,"match_result":1},)"
                          R"({"match_id":2,"hero_id":13,"start_time":1766300000,"game_mode":1,"match_mode":4,"player_team":1,"player_kills":14,"player_deaths":8,"player_assists":30,"net_worth":42600,"match_duration_s":2448,"match_result":1}])";
         check(BotDlLine(dh).find(L"**Victory** \u00b7 Haze \u00b7 Ranked \u00b7 14 / 8 / 30") == 0, "clip bot: the newest Deadlock match becomes one line", 0);
@@ -477,9 +501,6 @@ int SelfTest(App& a, const std::wstring& out) {
         check(mine(asked, "4242") && mine(R"(,"interaction":{"id":"8","user":{"id":"4242"}})", "4242") && !mine(asked, "4243") && !mine(asked, "") && !mine("", "") && !mine("", "4242") &&
               !BotRelayOk(std::string(R"({"embeds":[{"title":"x"}])") + asked + "}", "4242") && !BotRelayOk("", ""),
               "clip bot: a friend's PC answers only its own person's /p, once", 0);
-        std::string card = BotClipCard(L"hell *1* \"x\"", L"VALORANT", 15.4, 1080, 60, 134107738000000000LL), odd = BotClipCard(L"\u5263", L"", 0, 0, 0, 0);
-        check(card == "32768|### hell \\*1\\* \"x\"|attachment://hell_1_x.mp4|-# VALORANT \xC2\xB7 0:15 \xC2\xB7 1080p60 \xC2\xB7 <t:1766300200:R>" && odd == "32768|### \xE5\x89\xA3|attachment://clip.mp4",
-              "clip bot: a clip becomes one post with its name, video and details", 0);
         std::wstring uv; std::string uu, us, hex(64, 'a'), link = "https://github.com/soui1l/tone-deaf/releases/download/v0.10.0/tone-deaf-setup.exe";
         auto rel = [&](const std::string& url, const std::string& digest) {
             return ReadRelease("{\"tag_name\":\"v0.10.0\",\"assets\":[{\"name\":\"tone-deaf-setup.exe\",\"digest\":" + digest + ",\"browser_download_url\":\"" + url + "\"}]}", &uv, &uu, &us); };
@@ -576,9 +597,9 @@ int SelfTest(App& a, const std::wstring& out) {
         srv.join();
         CloseHandle(sp);
         check(hello.find("\"client_id\":\"1583451939943751702\"") != std::string::npos, "discord: handshake with TAO's application id", (double)hello.size());
-        check(act.find("\"details\":\"tao\"") != std::string::npos && act.find("\"label\":\"get\"") != std::string::npos &&
+        check(act.find("\"details\":\"xoxo\"") != std::string::npos && act.find("\"label\":\"use tone deaf\"") != std::string::npos &&
               act.find("\"start\":1700000000000") != std::string::npos && act.find("\"url\":\"https://example.com/tao\"") != std::string::npos,
-              "discord: status has the game (escaped), state, start time and button", (double)act.size());
+              "discord: status has \"xoxo\", start time and button", (double)act.size());
         auto users = DiscordLocalUsers();
         check(std::find(users.begin(), users.end(), "100000000000000042") != users.end(), "clip bot: learns who's signed in to Discord on this PC", (double)users.size());
         DiscordUpdate(DiscordState{});   // off again

@@ -1,9 +1,12 @@
-// tone-deaf-setup.exe resources: icon, embedded tone-deaf.exe (copied to build\payload.exe by build.ps1), asInvoker manifest
+// tone-deaf-setup.exe and paint-setup.exe resources: icon, the embedded exe (copied to build\payload.exe by build.ps1), asInvoker manifest
 // (without it Windows' installer detection would ask for admin because the name contains "Setup").
 #include <winver.h>
 #include "version.h"
 1 ICON "../assets/tone-deaf.ico"
 1 RCDATA "../build/payload.exe"
+#ifdef SERVER
+2 RCDATA "../build/server.zip"
+#endif
 1 24 "setup.manifest"
 
 VS_VERSION_INFO VERSIONINFO
@@ -16,12 +19,12 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "CompanyName", "tone deaf"
-      VALUE "FileDescription", "tone deaf setup"
-      VALUE "ProductName", "tone deaf"
+      VALUE "CompanyName", TD_NAME
+      VALUE "FileDescription", TD_NAME " setup"
+      VALUE "ProductName", TD_NAME
       VALUE "FileVersion", TD_VERSION_STR
       VALUE "ProductVersion", TD_VERSION_STR
-      VALUE "OriginalFilename", "tone-deaf-setup.exe"
+      VALUE "OriginalFilename", TD_FILE "-setup.exe"
     END
   END
   BLOCK "VarFileInfo"

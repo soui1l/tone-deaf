@@ -35,20 +35,7 @@ Rect GridRow(Ui& u, float x, float& y, float w, const std::wstring& label, const
     int cols = std::max(1, (int)(cw / colw));
     return Row(u, x, y, w, label, help, ctrl_w, (n + cols - 1) / cols * 36.f + 20);
 }
-// Clip bot token: read from the clipboard (it's never shown or typed), then wiped from it.
-std::wstring ClipboardText() {
-    std::wstring t;
-    if (!OpenClipboard(nullptr)) return t;
-    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (auto p = (const wchar_t*)GlobalLock(h)) { t = p; GlobalUnlock(h); }
-    CloseClipboard();
-    t.erase(0, t.find_first_not_of(L" \t\r\n")); t.erase(t.find_last_not_of(L" \t\r\n") + 1);
-    return t;
-}
-bool LooksLikeToken(const std::wstring& t) {   // three base64url parts: "MTU4...xyz.GaBcDe.abc..."
-    if (t.size() < 50 || t.size() > 120 || std::count(t.begin(), t.end(), L'.') != 2) return false;
-    return std::all_of(t.begin(), t.end(), [](wchar_t c) { return iswalnum(c) || c == L'.' || c == L'_' || c == L'-'; });
-}
-std::wstring AppId() { const char* id = DiscordAppId(); return std::wstring(id, id + strlen(id)); }
+
 
 Rect Cell(Rect r, int i, float colw) { int cols = std::max(1, (int)(r.w / colw)); return {r.x + (i % cols) * colw, r.y + (i / cols) * 36.f, colw - 6, 32}; }
 
@@ -381,7 +368,7 @@ void SettingsPage(Ctx& pc) {
         u.Text({r.x + 42 + (on ? 0 : 2 * t), r.y, r.w - 46, r.h}, kTabs[i].name, on ? kBodyBold : kBody, tc);
         if (hv && u.pressed && !on) { g_tab = i; u.focus = 0; }
     }
-    if (bar >= 0) { float by = u.Anim(Ui::Id(L"set-bar"), bar, 18); u.Fill({pc.r.x + 14, by + 9, 2.5f, 18}, u.th.accent, 1); }
+    if (bar >= 0) { float y0 = bar + 9, y1 = bar + 27; u.Glide(Ui::Id(L"set-bar"), &y0, &y1); u.Fill({pc.r.x + 14, y0, 2.5f, y1 - y0}, u.th.accent, 1); }
     u.Line(pc.r.x + list_w + 8, pc.r.y + 24, pc.r.x + list_w + 8, pc.r.B() - 24, Alpha(u.th.line, 0.6f));
     Ctx c{u, a, {pc.r.x + list_w + 10, pc.r.y, pc.r.w - list_w - 10, pc.r.h}, d};
     if (!Show(5) && !Show(7)) ColorPickerClose(u);
@@ -474,8 +461,8 @@ void SettingsPage(Ctx& pc) {
             if (!more) { set(d); Commit(c); return; }
             uint64_t b = 0; for (auto& cl : due) b += cl.size;
             std::wstring what = due.size() == 1 ? L"1 clip" : std::to_wstring(due.size()) + L" clips";
-            u.ShowModal({L"Delete " + what + L" now?", L"With this change your auto-delete rules match " + what + L" (" + FormatBytes(b) + L"). They are deleted permanently, not moved to the Recycle Bin.", L"Delete", L"Cancel", true,
-                         [&u, &a, &d, set] { set(d); Settings s = a.s; set(s); a.Apply(s); u.Toast(std::to_wstring(Library::Get().Cleanup(s)) + L" file(s) deleted"); }});
+            u.ShowModal({L"Delete " + what + L" now?", L"With this change your auto-delete rules match " + what + L" (" + FormatBytes(b) + L"). They are deleted permanently, not moved to the Recycle Bin.", L"Hold to delete", L"Cancel", true,
+                         [&u, &a, &d, set] { set(d); Settings s = a.s; set(s); a.Apply(s); u.Toast(std::to_wstring(Library::Get().Cleanup(s)) + L" file(s) deleted"); }, true});
         };
         auto Choice = [&](const wchar_t* id, Rect r, int Settings::*rule, std::vector<std::pair<int, std::wstring>> opts, const wchar_t* unit) {
             int sel = -1;
@@ -583,9 +570,9 @@ void SettingsPage(Ctx& pc) {
     }
 
     if (Show(6)) {
-        y = Top(L"Privacy", a.s.bot_token.empty() && a.s.post_clips ? L"tone deaf has no account or telemetry and uploads nothing by itself. The only exception is /p in Discord: tone deaf waits for yours through ntfy.sh, and then posts the clip you asked for. You can turn that off in Settings > Discord. Your Discord status goes through the Discord app on this PC."
-                              : a.s.bot_token.empty() ? L"tone deaf never uploads anything and has no account or telemetry. Everything stays on this PC. (Your Discord status is set through the Discord app: Settings > Discord.)"
-                              : L"tone deaf has no account or telemetry and uploads nothing by itself. The only exception is the clip bot (Settings > Discord): while it's on, it posts the clips you ask for to Discord. Your Discord status goes through the Discord app on this PC.");
+        y = Top(L"Privacy", PaintHere() ? L"No account, no telemetry, no uploads by tone deaf. Your Discord bot, paint, posts the clips you ask it for."   // one line: more is cut off
+                          : a.s.post_clips ? L"No account and no telemetry. Only what you ask for in Discord is uploaded (/post, /val shop): see Settings > Discord."
+                                           : L"No account, no telemetry, no uploads. Everything stays on this PC.");
         y = CardBlock(u, x, y, w, [&](float& ry, bool dry) {
             Rect r = Row(u, x, ry, w, L"Pause when I'm away", L"Stop recording after this long without keyboard/mouse input (not while a game runs).", 200);
             int mins[] = {0, 5, 10, 15, 30, 60};
@@ -678,10 +665,7 @@ void SettingsPage(Ctx& pc) {
             }
             }
             Divider(u, x, ry, w);
-            r = Row(u, x, ry, w, L"Show page names on hover", L"The icon sidebar slides open with the page names while the mouse is over it.", 60);
-            if (!dry) { bool v = d.sidebar_hover; if (u.Toggle(Ui::Id(L"s-sbhover"), r, &v)) { d.sidebar_hover = v; Commit(c); } }
-            Divider(u, x, ry, w);
-            r = GridRow(u, x, ry, w, L"Sidebar", L"Hide pages you don't use.", kPageCount - 2, 140, 560);
+            r = GridRow(u, x, ry, w, L"Pages", L"Hide the ones you don't use from the top bar.", kPageCount - 2, 140, 560);
             if (!dry) {
                 for (int i = 1, n = 0; i < kPageCount; i++) {
                     if (i == kSettings) continue;   // always reachable: every setting lives there
@@ -735,9 +719,9 @@ void SettingsPage(Ctx& pc) {
             Divider(u, x, ry, w);
             r = Row(u, x, ry, w, L"Reset to defaults", L"Every setting back to how tone deaf ships (clips are not touched).", 200);
             if (!dry && u.Button(Ui::Id(L"b-reset"), r, L"Reset...")) {
-                u.ShowModal({L"Reset all settings?", L"Hotkeys, quality, audio and game profiles go back to the defaults. Your clips stay where they are.", L"Reset", L"Cancel", true,
+                u.ShowModal({L"Reset all settings?", L"Hotkeys, quality, audio and game profiles go back to the defaults. Your clips stay where they are.", L"Hold to reset", L"Cancel", true,
                              [&a] { std::wstring tmp = a.ini + L".reset"; DeleteFileW(tmp.c_str()); Settings s = LoadSettings(tmp); DeleteFileW(tmp.c_str());
-                                    s.out_dir = a.s.out_dir; s.shot_dir = a.s.shot_dir; a.Apply(s); }});
+                                    s.out_dir = a.s.out_dir; s.shot_dir = a.s.shot_dir; a.Apply(s); }, true});
             }
             Divider(u, x, ry, w);
             r = Row(u, x, ry, w, L"Open settings file", a.ini, 200);
@@ -746,15 +730,15 @@ void SettingsPage(Ctx& pc) {
     }
 
     if (Show(9)) {
-        // The clip bot and the button link are the owner's own: they show only on the PC that already has them set up
-        // (a saved token or Valorant key, or clip_bot=1 in tone-deaf.ini). No way to open them from the window.
-        bool bot = !d.bot_token.empty() || !d.val_key.empty() || d.bot || g_owner_preview;
-        y = Top(L"Discord", bot ? L"Show tone deaf on your Discord profile, and post your clips in Discord with the clip bot."
-                                : L"Show tone deaf on your Discord profile, and post your clips in Discord with /p.");
+        // The bot isn't set up here: it's paint, with a dashboard of its own. Where it's installed next door, this is its owner's PC: it posts the clips
+        // here itself, and only the owner changes where the button links.
+        const bool bot = PaintHere() || g_owner_preview;
+        y = Top(L"Discord", bot ? L"Show tone deaf on your Discord profile."
+                                : L"Show tone deaf on your Discord profile, and post your clips and your Valorant shop in Discord.");
         y = CardBlock(u, x, y, w, [&](float& ry, bool dry) {
             Rect r = Row(u, x, ry, w, L"Show tone deaf on my Discord profile", DiscordRunning() ? L"Discord is open: your friends see \"tone deaf\" with what it's doing." : L"Discord isn't open right now. tone deaf shows up as soon as it is.", 60);
             if (!dry) { bool v = d.discord_rpc; if (u.Toggle(Ui::Id(L"dc-on"), r, &v)) { d.discord_rpc = v; Commit(c); } }
-            if (bot) {   // only the owner changes where the button links
+            if (bot) {
             Divider(u, x, ry, w);
             r = Row(u, x, ry, w, L"\"use tone deaf\" button", L"Where it links (a public https:// page). Empty: no button.", 360);
             if (!dry) { std::wstring t = d.discord_url; if (u.TextInput(Ui::Id(L"dc-url"), r, &t, L"https://", true)) { d.discord_url = t; Commit(c); } }
@@ -764,65 +748,12 @@ void SettingsPage(Ctx& pc) {
             }
             }
         });
-        if (!bot) y = Section(u, x, y + 14, w, L"Post clips in Discord", L"With the tone deaf bot: /p clip name, /list words or /game name, in any chat that has it.");
+        if (!bot) y = Section(u, x, y + 14, w, L"Post in Discord", L"With the bot, in any chat that has it: /post, /list or /game for your clips, /val shop for your own Valorant shop.");
         if (!bot) y = CardBlock(u, x, y, w, [&](float& ry, bool dry) {
-            Rect r = Row(u, x, ry, w, L"Post my clips with /p", d.post_clips ? (a.remote ? a.bot_status : BotStatus()) : L"Off. Turn it on to post the clips on this PC with /p in Discord. Nothing is uploaded until you type it.", 60);
+            Rect r = Row(u, x, ry, w, L"Answer my /post and /val shop", d.post_clips ? (a.remote ? a.bot_status : BotStatus()) : L"Off. Turn it on to post the clips on this PC with /post in Discord, and your Valorant shop with /val shop. Nothing is uploaded until you ask for it.", 60);
             if (!dry) { bool v = d.post_clips; if (u.Toggle(Ui::Id(L"post-clips"), r, &v)) { d.post_clips = v; Commit(c); } }
-        });
-        if (bot) y = Section(u, x, y + 14, w, L"Clip bot", L"Post your clips in Discord: ,p clip name in a server, or /p clip name in any chat. It's your own bot, run by tone deaf on this PC.");
-        if (bot) y = CardBlock(u, x, y, w, [&](float& ry, bool dry) {
-            std::wstring st = a.remote ? a.bot_status : BotStatus();
-            Rect r = Row(u, x, ry, w, L"Clip bot", !d.bot ? L"Off. Paste the bot's token below, then turn this on." : st.empty() ? L"Starting..." : st, 60);
-            if (!dry) { bool v = d.bot; if (u.Toggle(Ui::Id(L"bot-on"), r, &v)) { d.bot = v; Commit(c); } }
             Divider(u, x, ry, w);
-            r = Row(u, x, ry, w, L"Bot token", d.bot_token.empty() ? L"Developer Portal > Bot > Reset Token, copy it, then press Paste. tone deaf keeps it encrypted; only your Windows account can read it."
-                                                                     : L"Saved and encrypted: only your Windows account on this PC can read it.", 250);
-            auto secret = [&](const wchar_t* paste_id, const wchar_t* forget_id, const wchar_t* label, std::wstring& field, bool (*fits)(const std::wstring&),
-                              const wchar_t* none, const wchar_t* saved) {   // Paste (encrypted, clipboard emptied) and Remove
-                if (u.Button(Ui::Id(paste_id), {r.x, r.y, 132, r.h}, label)) {
-                    std::wstring t = ClipboardText();
-                    std::wstring blob = fits(t) ? BotProtectToken(t) : L"";
-                    if (blob.empty()) u.Toast(none, true);
-                    else {
-                        field = blob; Commit(c);
-                        if (OpenClipboard(nullptr)) { EmptyClipboard(); CloseClipboard(); }   // don't leave it lying around
-                        u.Toast(saved);
-                    }
-                    SecureZeroMemory(t.data(), t.size() * sizeof(wchar_t));
-                }
-                if (!field.empty() && u.Button(Ui::Id(forget_id), {r.x + 140, r.y, 110, r.h}, L"Remove")) { field.clear(); Commit(c); }
-            };
-            if (!dry) secret(L"bot-paste", L"bot-forget", L"Paste token", d.bot_token, LooksLikeToken, L"There's no bot token on the clipboard. Copy it in the Developer Portal first.",
-                             L"Token saved (and cleared from the clipboard)");
-            Divider(u, x, ry, w);
-            r = Row(u, x, ry, w, L"Valorant key", d.val_key.empty() ? L"For ,val: a free HenrikDev API key (their Discord, #get-a-key, VALORANT Basic Key). Copy it, then press Paste. Kept encrypted like the token."
-                                                                     : L"Saved and encrypted. ,val uses it to look up Valorant stats.", 250);
-            if (!dry) secret(L"val-paste", L"val-forget", L"Paste key", d.val_key, [](const std::wstring& t) {   // HDEV-xxxxxxxx-xxxx-...
-                return t.rfind(L"HDEV-", 0) == 0 && t.size() < 80 && std::all_of(t.begin(), t.end(), [](wchar_t ch) { return iswalnum(ch) || ch == L'-'; }); },
-                L"There's no HenrikDev key (HDEV-...) on the clipboard.", L"Valorant key saved (and cleared from the clipboard)");
-            Divider(u, x, ry, w);
-            r = Row(u, x, ry, w, L"Add the bot", L"To a server, or to your apps for /p in any chat. Only you can use the commands (your Discord accounts on this PC, and the bot's owner): they post the clips on this PC.", 298);
-            const std::wstring auth = L"https://discord.com/oauth2/authorize?client_id=" + AppId(), server = auth + L"&integration_type=0&scope=bot+applications.commands&permissions=";
-            if (!dry) {
-                if (u.Button(Ui::Id(L"bot-server"), {r.x, r.y, 150, r.h}, L"Add to a server")) OpenWithShell(server + std::to_wstring(kBotRights));
-                if (u.Button(Ui::Id(L"bot-apps"), {r.x + 158, r.y, 140, r.h}, L"Add to my apps")) OpenWithShell(auth + L"&scope=applications.commands&integration_type=1");
-            }
-            Divider(u, x, ry, w);
-            r = Row(u, x, ry, w, L"Someone else's server", L"If only you can see your clips there, that server blocks apps it hasn't added. Send its admin this invite: once the bot is added, everyone sees them.", 134);
-            if (!dry && u.Button(Ui::Id(L"bot-invite"), r, L"Copy invite")) {   // without the manage rights: nothing an admin would mind
-                CopyText(u.Hwnd(), server + L"117760"); u.Toast(L"Invite copied. Send it to an admin of that server");
-            }
-            Divider(u, x, ry, w);
-            r = Row(u, x, ry, w, L"Developer Portal", L"Turn on Message Content and Public Bot (Bot page), and User Install (Installation page). Without Public Bot, only you can add the bot to servers.", 134);
-            if (!dry && u.Button(Ui::Id(L"bot-portal"), r, L"Open portal")) OpenWithShell(L"https://discord.com/developers/applications/" + AppId() + L"/bot");
-            Divider(u, x, ry, w);
-            Row(u, x, ry, w, L"Useful commands", L",cmds  every command    ,p name  post a clip (no name: your newest)    ,list words  find clips, then ,p 2    ,game name  your newest clip from a game", 10);
-            Divider(u, x, ry, w);
-            Row(u, x, ry, w, L"Game commands", L",val name#tag  last 10 matches    ,val profile name#tag  rank, win rate, KDA    ,val match name#tag  last match scoreboard    ,val shop  featured bundles, and for you also tabs with your daily skins and accessories (/val signin: sign in once, so the Riot Client can stay closed)\n,dl name  last 10 Deadlock matches    ,dl profile name  rank, win rate, heroes    ,dl match name  both teams (Steam name, ID or profile link)\n,ow name#1234  Overwatch ranks, win rate, KDA    ,ow comp name#1234  competitive only    ,ow heroes name#1234  most played (BattleTag or Steam name)\n,roblox name  avatar and profile link", 10);
-            Divider(u, x, ry, w);
-            Row(u, x, ry, w, L"Other commands", L",music song  a song with a preview (none: random)\n,gif  a picture or video as a GIF: attach it, or reply to one\nThey all work with / in any chat too, with clip names suggested as you type. Clips over Discord's limit are shrunk first.", 10);
-            Divider(u, x, ry, w);
-            Row(u, x, ry, w, L"Server commands", L",purge  delete the last 500 messages in a channel    ,purge 50  the last 50\n,remove  delete every channel and role in your server (asks first)\n,ping @someone 5  ping a person or a role 5 times (50 at most)\nThey work with / too. /ping also works in DMs and group chats, 5 at a time; the other two only in servers. Only you can use them: the account signed in to Discord on this PC, or the bot's owner. The bot gets the rights for them when you add it. If it says it lacks them, press Add to a server again.", 10);
+            Row(u, x, ry, w, L"What this sends", L"tone deaf hears your commands through ntfy.sh, checks with Discord that they're yours, and then posts the clip or shop picture you asked for. Nothing else is uploaded. Type /val signin to sign in for your shop, or to sign out: that's on Riot's own page, once, and the sign-in stays on this PC.", 10);
         });
     }
 

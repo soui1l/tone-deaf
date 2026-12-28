@@ -196,13 +196,7 @@ void Home(Ctx& c) {
                 bool hv = u.Hover({t.x, t.y, t.w, t.h + 44});
                 if (hv) u.hand = true;
                 float kz = u.Anim(Ui::Id(cl.path.c_str(), 9), hv ? 1.f : 0.f);
-                u.Fill(t, u.th.card2, 10);
-                if (ID2D1Bitmap* b = Thumb(u, cl.path)) {   // hover: the picture leans in a little
-                    u.PushClip(t);
-                    float gx = t.w * 0.035f * kz, gy = t.h * 0.035f * kz;
-                    u.Image({t.x - gx, t.y - gy, t.w + 2 * gx, t.h + 2 * gy}, b, 1, true, 10);
-                    u.PopClip();
-                } else u.Icon(t, cl.shot ? icon::Image : icon::Video, u.th.faint, kIconBig);
+                ThumbCard(u, t, cl.path, cl.shot ? icon::Image : icon::Video, 10, kz);
                 if (kz > 0) {
                     u.Stroke(t, Alpha(u.th.accent, kz), 10, 1.5f);
                     u.Fill({t.x + t.w / 2 - 22, t.y + t.h / 2 - 22, 44, 44}, Alpha(Hex(0), 0.55f * kz), 22);

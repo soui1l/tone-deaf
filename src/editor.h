@@ -88,6 +88,7 @@ struct ExportSettings {
     std::wstring codec = L"h264";
     bool mix_audio = true;          // one mixed stereo track (what Discord/phones play) vs keep tracks separate
     double from = 0, to = -1;       // export a section of the timeline (-1 = to the end)
+    bool direct = false;            // a whole clip with nothing cut, drawn or coloured: its frames never leave the graphics card (about 5x faster)
     std::wstring path;
 };
 class ExportJob {

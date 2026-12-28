@@ -5,17 +5,26 @@
 //   tone-deaf-setup.exe /update "D:\some folder\tone-deaf.exe"  a copy outside the install folder: replaces only that exe
 //   uninstall.exe /uninstall    (this same exe, copied into the install folder) removes tone deaf; clips are kept
 //   add /S to either for no dialogs
+// Built with -DPAINT it is paint-setup.exe, the same for paint.exe (the clip bot) in Programs\paint: one Start menu entry, "paint bot", that opens
+// its dashboard (paint.exe --dashboard), and paint starts with Windows by itself. Neither installer closes the other program.
+// With -DDASH too it is paint-dashboard-setup.exe (Programs\paint-dashboard). RCDATA 2 is the bot for a Linux server (src/server), which the dashboard
+// takes out of the copy that stays as uninstall.exe.
 #include <windows.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <string>
 #include "version.h"
+#ifdef PAINT
+#include "common.h"   // BotName
+#endif
+#define NAME L"" TD_NAME
+#define FILE_ L"" TD_FILE
 
-static const wchar_t* kUninstKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\tone-deaf";
+static const wchar_t* kUninstKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" FILE_;
 static const wchar_t* kOldUninstKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TAO";   // before 0.2.1
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static std::wstring g_dir;
-static std::wstring g_exe = L"tone-deaf.exe";   // a copy updated in place may have another name
+static std::wstring g_exe = FILE_ L".exe";   // a copy updated in place may have another name
 static bool g_update; // /update: tone deaf is closing by itself, wait for it
 static bool g_quiet;  // /S: no dialogs, TAO not started (scripted installs, tests)
 
@@ -25,13 +34,35 @@ static std::wstring Known(REFKNOWNFOLDERID id) {
     CoTaskMemFree(p);
     return r;
 }
-static bool Ask(const wchar_t* text) { return g_quiet || MessageBoxW(nullptr, text, L"tone deaf setup", MB_YESNO | MB_ICONQUESTION) == IDYES; }
-static void Say(const wchar_t* text, UINT icon = MB_ICONINFORMATION) { if (!g_quiet) MessageBoxW(nullptr, text, L"tone deaf setup", MB_OK | icon); }
+static bool Ask(const wchar_t* text) { return g_quiet || MessageBoxW(nullptr, text, NAME L" setup", MB_YESNO | MB_ICONQUESTION) == IDYES; }
+static void Say(const wchar_t* text, UINT icon = MB_ICONINFORMATION) { if (!g_quiet) MessageBoxW(nullptr, text, NAME L" setup", MB_OK | icon); }
+#ifdef PAINT
+static std::wstring Shortcut(REFKNOWNFOLDERID where) {   // "paint" alone is Microsoft's
+#ifdef DASH
+    return Known(where) + L"\\paint dashboard.lnk";
+#else
+    return Known(where) + L"\\paint bot.lnk";
+#endif
+}
+#else
 static std::wstring Shortcut(REFKNOWNFOLDERID where) { return Known(where) + L"\\tone deaf.lnk"; }   // the app is "tone deaf" since 0.2
+#endif
 static std::wstring OldShortcut(REFKNOWNFOLDERID where) { return Known(where) + L"\\tao.lnk"; }
 
 // Closes only tone deaf running from `dir` (so its files can be replaced, moved or removed); older ones were TAO.exe.
-static void CloseRunning(const std::wstring& dir) {
+// Looks again until none is left: up to 0.3.17 the recorder kept the clip bot's process running, and may have started it again.
+static void CloseRunning(const std::wstring& dir, int looks = 4) {
+#if defined(DASH)
+    if (HWND w = FindWindowW(DashClass(dir).c_str(), nullptr)) { PostMessageW(w, WM_CLOSE, 0, 0); g_update = true; }
+#elif defined(PAINT)
+    // paint says goodbye to Discord and closes when it's asked. Holding its lock until this installer ends keeps tone deaf from starting it again.
+    const std::wstring tone = NextDoor(dir, L"tone-deaf");
+    static HANDLE lock = CreateMutexW(nullptr, FALSE, BotName(tone, L"").c_str());
+    if (HANDLE q = OpenEventW(EVENT_MODIFY_STATE, FALSE, BotName(tone, L".paint").c_str())) { SetEvent(q); CloseHandle(q); }
+    if (HWND w = FindWindowW(DashClass(dir).c_str(), nullptr)) PostMessageW(w, WM_CLOSE, 0, 0);   // the dashboard is the same exe
+    g_update = lock != nullptr;   // so wait for it below
+#endif
+    bool any = false;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     PROCESSENTRY32W pe{sizeof(pe)};
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
@@ -40,11 +71,13 @@ static void CloseRunning(const std::wstring& dir) {
         if (!h) continue;
         wchar_t path[MAX_PATH]; DWORD n = MAX_PATH;
         if (QueryFullProcessImageNameW(h, 0, path, &n) && !lstrcmpiW(path, (dir + L"\\" + pe.szExeFile).c_str())) {
+            any = true;
             if (!g_update || WaitForSingleObject(h, 10000) != WAIT_OBJECT_0) { TerminateProcess(h, 0); WaitForSingleObject(h, 3000); }
         }
         CloseHandle(h);
     }
     CloseHandle(snap);
+    if (any && looks > 1) CloseRunning(dir, looks - 1);
 }
 
 static bool WriteTao() {
@@ -69,6 +102,7 @@ static void SetStr(HKEY k, const wchar_t* name, const std::wstring& v) {
 // 0.2.1 renamed the folder and the files. An older install moves over whole: settings, library, thumbnails, your
 // pictures (tone deaf renames tao.ini itself on its first start). If the folder can't be moved, its files are copied.
 static void MoveOldInstall() {
+#ifndef PAINT
     std::wstring old = Known(FOLDERID_LocalAppData) + L"\\Programs\\TAO";
     if (GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES || GetFileAttributesW(g_dir.c_str()) != INVALID_FILE_ATTRIBUTES) return;
     CloseRunning(old);
@@ -92,36 +126,49 @@ static void MoveOldInstall() {
         }
         RegCloseKey(k);
     }
+#endif
 }
 
 static int Install() {
     MoveOldInstall();
     SHCreateDirectoryExW(nullptr, g_dir.c_str(), nullptr);
     CloseRunning(g_dir);
-    if (!WriteTao()) { Say(L"Couldn't write tone-deaf.exe. Exit tone deaf from its tray icon and run setup again.", MB_ICONERROR); return 2; }
+    if (!WriteTao()) { Say(L"Couldn't write " FILE_ L".exe. Close " NAME L" and run setup again.", MB_ICONERROR); return 2; }
     wchar_t self[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::wstring uninst = g_dir + L"\\uninstall.exe", exe = g_dir + L"\\tone-deaf.exe";
+    std::wstring uninst = g_dir + L"\\uninstall.exe", exe = g_dir + L"\\" FILE_ L".exe";
     CopyFileW(self, uninst.c_str(), FALSE);
 
     IShellLinkW* sl = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl)))) {
+#ifdef PAINT
+        sl->SetPath(exe.c_str()); 
+#ifndef DASH
+        sl->SetArguments(L"--dashboard");
+#endif
+        sl->SetWorkingDirectory(g_dir.c_str()); sl->SetDescription(L"The dashboard of paint, your Discord bot");
+#else
         sl->SetPath(exe.c_str()); sl->SetWorkingDirectory(g_dir.c_str()); sl->SetDescription(L"tone deaf instant replay");
+#endif
         IPersistFile* pf = nullptr;
         if (SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf)))) {
+#ifdef PAINT
+            pf->Save(Shortcut(FOLDERID_Programs).c_str(), TRUE);
+#else
             for (auto id : {&FOLDERID_Programs, &FOLDERID_Desktop}) {
                 DeleteFileW(Shortcut(*id).c_str());
                 DeleteFileW(OldShortcut(*id).c_str());   // tao.lnk from before the rename
                 pf->Save(Shortcut(*id).c_str(), TRUE);
             }
+#endif
             pf->Release();
         }
         sl->Release();
     }
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kUninstKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
-        SetStr(k, L"DisplayName", L"tone deaf");
+        SetStr(k, L"DisplayName", NAME);
         SetStr(k, L"DisplayVersion", L"" TD_VERSION_STR);
-        SetStr(k, L"Publisher", L"tone deaf");
+        SetStr(k, L"Publisher", NAME);
         SetStr(k, L"DisplayIcon", exe);
         SetStr(k, L"InstallLocation", g_dir);
         SetStr(k, L"UninstallString", L"\"" + uninst + L"\" /uninstall");
@@ -144,7 +191,7 @@ static int UpdateCopy(const std::wstring& exe) {
     g_dir = exe.substr(0, cut); g_exe = exe.substr(cut + 1);
     CloseRunning(g_dir);
     bool ok = WriteTao();
-    if (!ok) Say(L"Couldn't replace tone deaf's exe, so this is still the old version. Try the update again.", MB_ICONERROR);
+    if (!ok) Say(L"Couldn't replace " NAME L"'s exe, so this is still the old version. Try the update again.", MB_ICONERROR);
     if (!g_quiet) ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, g_dir.c_str(), SW_SHOWNORMAL);
     return ok ? 0 : 2;
 }
@@ -162,33 +209,54 @@ static void Remove(const wchar_t* what) {
 static bool ContinueFromTemp(const wchar_t* args) {
     wchar_t self[MAX_PATH], tmp[MAX_PATH]; GetModuleFileNameW(nullptr, self, MAX_PATH); GetTempPathW(MAX_PATH, tmp);
     if (lstrcmpiW(self, (g_dir + L"\\uninstall.exe").c_str())) return false;   // this is the copy (or the setup exe)
-    std::wstring copy = std::wstring(tmp) + L"tone-deaf-uninstall.exe";
+    std::wstring copy = std::wstring(tmp) + FILE_ L"-uninstall.exe";
     return CopyFileW(self, copy.c_str(), FALSE) && (INT_PTR)ShellExecuteW(nullptr, L"open", copy.c_str(), args, tmp, SW_SHOWNORMAL) > 32;
 }
 
 static int Uninstall() {
-    if (!Ask(L"Remove tone deaf and its settings?\n\nYour clips and screenshots are kept.")) return 1;
+#ifdef DASH
+    if (!Ask(L"Remove " NAME L"?\n\nThe bot itself isn't touched, here or on a server. The key to the server goes: to connect again, open the server's paint.ini.")) return 1;
+#else
+    if (!Ask(L"Remove " NAME L" and its settings?\n\nYour clips and screenshots are kept.")) return 1;
+#endif
     CloseRunning(g_dir);
-    DeleteFileW(Shortcut(FOLDERID_Programs).c_str()); DeleteFileW(OldShortcut(FOLDERID_Programs).c_str());
+    DeleteFileW(Shortcut(FOLDERID_Programs).c_str());
+#ifndef PAINT
+    DeleteFileW(OldShortcut(FOLDERID_Programs).c_str());
     DeleteFileW(Shortcut(FOLDERID_Desktop).c_str()); DeleteFileW(OldShortcut(FOLDERID_Desktop).c_str());
+#endif
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstKey);
     HKEY k;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
-        RegDeleteValueW(k, L"tone deaf"); RegDeleteValueW(k, L"TAO"); RegCloseKey(k);
+#if defined(DASH)   // it never starts with Windows
+#elif defined(PAINT)
+        RegDeleteValueW(k, NAME);
+#else
+        RegDeleteValueW(k, NAME); RegDeleteValueW(k, L"tone deaf bot"); RegDeleteValueW(k, L"TAO");
+#endif
+        RegCloseKey(k);
     }
+#if defined(DASH)
+    for (const wchar_t* f : {L"paint-dashboard.exe", L"dashboard.ini", L"paint-dashboard.log", L"paint-dashboard.old.log"}) DeleteFileW((g_dir + L"\\" + f).c_str());
+    Remove(L"cache");
+#elif defined(PAINT)
+    for (const wchar_t* f : {L"paint.exe", L"paint.ini", L"paint.log", L"paint.old.log", L"bot.json", L"bot-profile.txt"}) DeleteFileW((g_dir + L"\\" + f).c_str());
+    for (const wchar_t* f : {L"cache", L"riot"}) Remove(f);
+#else
     // Only files tone deaf itself creates (and the tao names from before 0.2.1); the folder goes only if nothing else is left (e.g. a Clips fallback folder stays).
-    for (const wchar_t* f : {L"tone-deaf.exe", L"tone-deaf.ini", L"tone-deaf.log", L"tone-deaf.old.log", L"TAO.exe", L"tao.ini", L"tao.log", L"tao.old.log", L"library.db", L"wgc.json"}) DeleteFileW((g_dir + L"\\" + f).c_str());
+    for (const wchar_t* f : {L"tone-deaf.exe", L"tone-deaf.ini", L"tone-deaf.log", L"tone-deaf.old.log", L"TAO.exe", L"tao.ini", L"tao.log", L"tao.old.log", L"library.db", L"wgc.json", L"bot.json"}) DeleteFileW((g_dir + L"\\" + f).c_str());
     for (const wchar_t* f : {L"clip-sound.*", L"banner.*", L"*hook_*.dll", L"cache", L"riot"}) Remove(f);
+#endif
     std::wstring self = g_dir + L"\\uninstall.exe";   // the copy that started this one may still be closing
     for (int i = 0; i < 50 && !DeleteFileW(self.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND; i++) Sleep(100);
     RemoveDirectoryW(g_dir.c_str());
-    Say(L"tone deaf was removed.");
+    Say(NAME L" was removed.");
     return 0;
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    g_dir = Known(FOLDERID_LocalAppData) + L"\\Programs\\tone-deaf";
+    g_dir = Known(FOLDERID_LocalAppData) + L"\\Programs\\" FILE_;
     g_quiet = wcsstr(cmd, L"/S");
     g_update = wcsstr(cmd, L"/update");
     int argc = 0;

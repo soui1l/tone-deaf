@@ -60,6 +60,15 @@ HRESULT SetU32(ICodecAPI* api, const GUID& g, UINT32 v) {
 }
 }  // namespace
 
+// The encoder test (src/selftest.cpp) feeds the encoder empty frames: no screen is captured. Only in test builds.
+static bool BlankFrames(const Settings& s) {
+#ifdef TD_SELFTEST
+    return s.source == L"blank";
+#else
+    return false;
+#endif
+}
+
 HRESULT VideoEngine::Start(const Settings& s) {
     s_ = s;
     HR(Init());
@@ -84,7 +93,13 @@ void VideoEngine::Stop() {
     *phase_ = "stopping the encoder";
     wgc_.reset();
     CloseGame(false);
-    if (mft_) { mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0); mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0); }
+    // NVIDIA's encoder must not be shut down with a frame still inside: its "frame finished" callback then runs on an object that is
+    // already gone, which took the whole recorder down (about 1 restart in 40), or its shutdown hangs for 5 s. So the last frame comes
+    // out first. (MFT_MESSAGE_COMMAND_DRAIN makes it worse: it queues one more.) Check: --selftest-encoder
+    if (mft_) mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+    for (int64_t t = Now100ns(); events_ && in_flight_ > 0 && Now100ns() - t < 10000000 && SUCCEEDED(DrainEncoder());) if (in_flight_ > 0) Sleep(1);
+    if (in_flight_ > 0) { Log("the encoder kept %d frame(s): leaving it in memory", in_flight_); mft_->AddRef(); }   // never freed, so a late callback is harmless
+    if (mft_) mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
     if (auto sh = ComPtr<IMFShutdown>(); mft_ && SUCCEEDED(mft_.As(&sh))) sh->Shutdown();
     *done = true;
 }
@@ -218,6 +233,7 @@ RECT WindowClientCrop(HWND h, UINT cw, UINT ch) {
 // (Re)creates the duplication and its VideoProcessor for the current desktop mode.
 // Called again after DXGI_ERROR_ACCESS_LOST (resolution change, fullscreen switch, UAC secure desktop) and when game capture ends.
 HRESULT VideoEngine::OpenDuplication() {
+    if (BlankFrames(s_)) return S_OK;
     dup_.Reset(); dda_ = {}; cached_view_.Reset(); cached_src_ = nullptr;
     // DuplicateOutput1 keeps working when the display is in HDR mode (DXGI tone-maps to BGRA8 for us);
     // plain DuplicateOutput returns DXGI_ERROR_UNSUPPORTED there.
@@ -496,6 +512,7 @@ HRESULT VideoEngine::HandleOutput() {
     }
     if (FAILED(hr)) { if (provides_samples_ && ob.pSample) ob.pSample->Release(); return hr; }
     ComPtr<IMFSample> smp; smp.Attach(provides_samples_ ? ob.pSample : own.Detach());
+    in_flight_--;
     auto p = std::make_shared<Packet>();
     smp->GetSampleTime(&p->pts);
     if (FAILED(smp->GetSampleDuration(&p->dur))) p->dur = 10000000 / s_.fps;
@@ -544,7 +561,7 @@ void VideoEngine::Loop() {
     const int64_t period = 10000000 / s_.fps;
     const int64_t t0 = Now100ns();
     int64_t n = 0, last_poll = 0, fps_t = t0, fps_frames = 0, fps_presents = -1;
-    bool have_frame = false;
+    bool have_frame = BlankFrames(s_);
     while (run_) {
         *phase_ = "waiting for the next frame";
         int64_t next = t0 + n * period, now = Now100ns();
@@ -635,7 +652,7 @@ void VideoEngine::Loop() {
                 InputVizDraw(iv_.get(), dev_.Get(), ctx_.Get(), pool_tex_[k].Get(), s_.width, s_.height);   // keys/mouse, if on
                 pool_[k]->SetSampleTime(t0 + n * period);
                 pool_[k]->SetSampleDuration(period);
-                if (SUCCEEDED(mft_->ProcessInput(in_id_, pool_[k].Get(), 0))) { credits_--; stats.frames++; lat_pts_[n % 16] = t0 + n * period; lat_t_[n % 16] = Now100ns(); }
+                if (SUCCEEDED(mft_->ProcessInput(in_id_, pool_[k].Get(), 0))) { credits_--; in_flight_++; stats.frames++; lat_pts_[n % 16] = t0 + n * period; lat_t_[n % 16] = Now100ns(); }
                 else { stats.dropped++; stats.busy++; }
             } else { stats.dropped++; stats.busy++; }  // encoder still busy: drop rather than stall the capture clock
         }

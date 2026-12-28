@@ -24,6 +24,7 @@ class Library {
 public:
     static Library& Get();
     void Open(const std::wstring& exe_dir, const Settings& s);
+    void Read(const std::wstring& dir, const std::wstring& clips);   // paint: what tone deaf knows about the clips, without ever writing anything there
     void SetRoots(const std::wstring& clips, const std::wstring& shots);
     void Rescan();                                             // background: find new/removed files
     void Add(const std::wstring& path, const std::wstring& game, const std::vector<double>& marks);

@@ -339,11 +339,7 @@ void Clips(Ctx& c) {
             Card(u, card, hv);
             if (sel) u.Stroke(card, u.th.accent, 12, 2);
             Rect t{card.x + 6, card.y + 6, card.w - 12, th - 6};
-            u.Fill(t, u.th.card2, 8);
-            if (ID2D1Bitmap* b = Thumb(u, cl.path)) {   // hover: the picture leans in a little
-                float kz = u.Anim(Ui::Id(cl.path.c_str(), 19), hv ? 1.f : 0.f), gx = t.w * 0.035f * kz, gy = t.h * 0.035f * kz;
-                u.PushClip(t); u.Image({t.x - gx, t.y - gy, t.w + 2 * gx, t.h + 2 * gy}, b, 1, true, 8); u.PopClip();
-            } else u.Icon(t, cl.shot ? icon::Image : icon::Video, u.th.faint, kIconBig);
+            ThumbCard(u, t, cl.path, cl.shot ? icon::Image : icon::Video, 8, k);
             if (!cl.shot && cl.duration > 0) Pill(u, {t.R() - 56, t.B() - 26, 50, 20}, FormatDuration(cl.duration), Hex(0xFFFFFF));
             if (cl.shot) Pill(u, {t.x + 6, t.B() - 26, 86, 20}, L"Screenshot", Hex(0xFFFFFF));
             if (!cl.dup_of.empty()) Pill(u, {t.x + 6, t.y + 6, 80, 20}, L"Duplicate", u.th.warn);
@@ -384,8 +380,7 @@ void Clips(Ctx& c) {
             if (hv) u.hand = true;
             u.Fill(r, sel ? Alpha(u.th.accent, 0.18f) : hv ? u.th.hover : u.th.card, 8);
             Rect t{r.x + 6, r.y + 5, 80, 46};
-            u.Fill(t, u.th.card2, 6);
-            if (ID2D1Bitmap* b = Thumb(u, cl.path)) u.Image(t, b, 1, true, 6);
+            ThumbCard(u, t, cl.path, 0, 6);
             ClipName(u, {x + 100, r.y, w * 0.42f - 130, r.h}, cl, kBody, u.Hover(r));
             if (cl.fav) u.Icon({x + w * 0.42f - 28, r.y, 22, r.h}, icon::StarFill, u.th.warn, kIconSmall);
             u.Text({cols_x[0], r.y, w * 0.15f, r.h}, cl.game.empty() ? L"-" : cl.game, kSmall, u.th.sub);

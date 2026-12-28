@@ -16,7 +16,8 @@ struct State {
     bool open = false;
     float k = 1;       // DPI scale
     int w = 0, h = 0;
-    POINT pos{};
+    POINT pos{}, at{};
+    float grow = 1;    // 0..1 while it opens: it grows out of the point that was clicked
 };
 State g;
 ComPtr<ID2D1Factory> g_f;
@@ -60,6 +61,8 @@ void Paint(HWND wnd, const std::wstring* png = nullptr) {   // png: test mode, w
         rt->BindDC(mem, &rc);
         rt->BeginDraw();
         rt->Clear({0, 0, 0, 0});
+        float s = 0.55f + 0.45f * g.grow;
+        rt->SetTransform(D2D1::Matrix3x2F::Scale(s, s, {(float)(g.at.x - g.pos.x), (float)(g.at.y - g.pos.y)}));
         ComPtr<ID2D1SolidColorBrush> br; rt->CreateSolidColorBrush({0.039f, 0.043f, 0.051f, 1}, &br);   // tone deaf ink
         D2D1_ROUNDED_RECT box{{0.5f, 0.5f, g.w - 0.5f, g.h - 0.5f}, kRadius * k, kRadius * k};
         rt->FillRoundedRectangle(box, br.Get());
@@ -92,7 +95,7 @@ void Paint(HWND wnd, const std::wstring* png = nullptr) {   // png: test mode, w
     }
     if (png) { GdiFlush(); SaveImage(*png, (const uint8_t*)bits, g.w, g.h, g.w * 4, false); }
     POINT src{0, 0}; SIZE sz{g.w, g.h};
-    BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, (BYTE)(255 * g.grow), AC_SRC_ALPHA};
     if (wnd) UpdateLayeredWindow(wnd, screen, &g.pos, &sz, mem, &src, 0, &bf, ULW_ALPHA);
     SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); ReleaseDC(nullptr, screen);
 }
@@ -103,6 +106,13 @@ LRESULT CALLBACK MenuProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int i = Hit(GET_Y_LPARAM(l) / g.k);
         if (i != g.hover) { g.hover = i; Paint(h); }
         TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, h, 0}; TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_TIMER: {
+        float t = 1 - std::min(1.f, (GetTickCount64() - g_opened) / 180.f);
+        g.grow = 1 - t * t * t;
+        if (t <= 0) KillTimer(h, 1);
+        Paint(h);
         return 0;
     }
     case WM_MOUSELEAVE: if (g.hover >= 0) { g.hover = -1; Paint(h); } return 0;
@@ -142,13 +152,13 @@ static bool Layout(const std::vector<MenuItem>& items, POINT at) {
     float wd = std::max(190.f, kPad * 2 + 38 + tw + (rw > 0 ? 28 + rw : 0) + 18);
     g.w = (int)(wd * g.k); g.h = (int)((Top((int)items.size()) + kPad) * g.k);
     MONITORINFO mi{sizeof mi}; GetMonitorInfoW(mon, &mi);
-    g.pos = at;   // keep it on the screen: open left/up when there's no room
+    g.pos = g.at = at;   // keep it on the screen: open left/up when there's no room
     if (g.pos.x + g.w > mi.rcWork.right) g.pos.x = std::max(mi.rcWork.left, (LONG)(at.x - g.w));
     if (g.pos.y + g.h > mi.rcWork.bottom) g.pos.y = std::max(mi.rcWork.top, (LONG)(at.y - g.h));
     return true;
 }
 
-void PopupMenuImage(const std::vector<MenuItem>& items, const std::wstring& png) { if (Layout(items, {0, 0})) Paint(nullptr, &png); }
+void PopupMenuImage(const std::vector<MenuItem>& items, const std::wstring& png, float grow) { if (Layout(items, {0, 0})) { g.grow = grow; Paint(nullptr, &png); } }
 
 int PopupMenu(const std::vector<MenuItem>& items, POINT at) {
     if (!Layout(items, at)) return 0;
@@ -161,8 +171,9 @@ int PopupMenu(const std::vector<MenuItem>& items, POINT at) {
     HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"TAO.menu", L"", WS_POPUP, g.pos.x, g.pos.y, g.w, g.h,
                                nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!wnd) return 0;
-    Paint(wnd);
     g.open = true; g_opened = GetTickCount64();
+    if (!AppReady() || TheApp().s.ui_motion) { g.grow = 0; SetTimer(wnd, 1, 15, nullptr); }
+    Paint(wnd);
     ShowWindow(wnd, SW_SHOW);
     SetForegroundWindow(wnd);
     MSG msg{};

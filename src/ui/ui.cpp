@@ -41,8 +41,7 @@ Theme AsciiTheme(int which) {
     return t;
 }
 
-// Text on an accent fill: dark on light accents (lime, bone), white otherwise.
-static Color OnColor(Color c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b > 0.6f ? Hex(0x0A0B0D) : Hex(0xFFFFFF); }
+Color OnColor(Color c) { return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b > 0.6f ? Hex(0x0A0B0D) : Hex(0xFFFFFF); }
 
 std::wstring FormatBytes(uint64_t b) {
     wchar_t s[32];
@@ -537,6 +536,28 @@ float Ui::Anim(uint64_t id, float target, float speed) {
     return v;
 }
 
+void Ui::Glide(uint64_t id, float* a, float* b) {
+    auto it = anim_.find(id);
+    bool fwd = it != anim_.end() && *a > it->second;
+    *a = Anim(id, *a, fwd ? 11.f : 24.f);
+    *b = Anim(Id(id, 99), *b, fwd ? 24.f : 11.f);
+}
+
+void Ui::PushGrow(float x, float y, float k) {
+    if (k >= 1) return;
+    grow_ = true;
+    float s = 0.55f + 0.45f * k;
+    dc_->SetTransform(D2D1::Matrix3x2F::Scale(s, s, {x, y}));
+    D2D1_LAYER_PARAMETERS1 lp{{-1e6f, -1e6f, 1e6f, 1e6f}, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Identity(), k, nullptr, D2D1_LAYER_OPTIONS1_NONE};
+    dc_->PushLayer(&lp, nullptr);
+}
+void Ui::PopGrow() {
+    if (!grow_) return;
+    grow_ = false;
+    dc_->PopLayer();
+    dc_->SetTransform(D2D1::Matrix3x2F::Translation(ox_, oy_));
+}
+
 // Buttons: primary = solid accent (no gradients), secondary = hairline outline. Hover lifts the fill, the glyph
 // nudges forward, a press sinks the button by a pixel.
 bool Ui::Button(uint64_t id, Rect r, const std::wstring& label, wchar_t glyph, bool primary, bool enabled) {
@@ -574,10 +595,10 @@ bool Ui::Toggle(uint64_t id, Rect r, bool* v) {
     if (hv) hand = true;
     bool changed = false;
     if (hv && pressed) { *v = !*v; changed = true; }
-    float t = Anim(id, *v ? 1.f : 0.f, 18);
+    float t = Anim(id, *v ? 1.f : 0.f, 14), s = 4 * t * (1 - t), kw = 16 + 9 * s, kh = 16 - 3 * s;   // the knob stretches on its way and lands round
     Fill(p, Mix(th.card2, th.accent, t), 11);
     if (t < 1) Stroke(p, Alpha(Mix(th.line, th.text, hv ? 0.25f : 0.f), 1 - t), 11);
-    Fill({p.x + 3 + t * 18, p.y + 3, 16, 16}, Mix(th.sub, OnColor(th.accent), t), 8);
+    Fill({p.x + 3 + t * (34 - kw), p.y + 11 - kh / 2, kw, kh}, Mix(th.sub, OnColor(th.accent), t), 8);
     return changed;
 }
 
@@ -629,6 +650,7 @@ bool Ui::Dropdown(uint64_t id, Rect r, const std::vector<std::wstring>& items, i
         float ih = 32, ph = std::min<float>(items.size() * ih + 8, 10 * ih + 8);
         Rect s{r.x + ox_, r.B() + oy_ + 4, std::max(r.w, 160.f), ph};
         if (s.B() > h_ - 8) s.y = r.y + oy_ - ph - 4;
+        popup_.ox = s.x + r.w / 2; popup_.oy = s.y > r.y + oy_ ? s.y : s.B();   // out of the button, down or up
         if (s.y < 8) s.y = 8;
         popup_.r = s;
         pressed = false;
@@ -639,12 +661,12 @@ bool Ui::Dropdown(uint64_t id, Rect r, const std::vector<std::wstring>& items, i
 
 void Ui::DrawPopups() {
     if (!popup_.open) return;
-    float k = th.motion ? Ease((NowMs() - popup_.t0) / 150.f) : 1.f;
+    float k = th.motion ? Ease((NowMs() - popup_.t0) / 200.f) : 1.f;
     if (k < 1) RequestFrame();
     Rect r = popup_.r;
-    r.y -= (1 - k) * 6;
+    PushGrow(popup_.ox, popup_.oy, k);
     float ih = 32;
-    Fill({r.x, r.y + 6, r.w, r.h}, Hex(0, 0.4f * k), 10);
+    Fill({r.x, r.y + 6, r.w, r.h}, Hex(0, 0.4f), 10);
     Fill(r, th.card2, 10); Stroke(r, th.line, 10);
     int n = (int)popup_.items.size(), visible = std::min(n, 10);
     static int scroll = 0;
@@ -661,6 +683,7 @@ void Ui::DrawPopups() {
         if (hv && pressed) { popup_.result = it; popup_.open = false; RequestFrame(0); }
     }
     PopClip();
+    PopGrow();
 }
 
 bool Ui::TextInput(uint64_t id, Rect r, std::wstring* s, const std::wstring& placeholder, bool commit_on_enter) {
@@ -734,8 +757,9 @@ bool Ui::Segmented(uint64_t id, Rect r, const std::vector<std::wstring>& items, 
     }
     if (items.empty()) return changed;
     int s = std::clamp(*sel, 0, (int)n - 1);
-    float cx = Anim(id, r.x + w * (s + 0.5f), 18), uw = Anim(Id(id, 99), std::min(w - 12, TextWidth(items[s], kBodyBold) + 16), 18);
-    Fill({cx - uw / 2, r.B() - 2, uw, 2}, th.accent);
+    float cx = r.x + w * (s + 0.5f), uw = std::min(w - 12, TextWidth(items[s], kBodyBold) + 16), x0 = cx - uw / 2, x1 = cx + uw / 2;
+    Glide(id, &x0, &x1);
+    Fill({x0, r.B() - 2, x1 - x0, 2}, th.accent);
     return changed;
 }
 
@@ -777,9 +801,20 @@ void Ui::DrawModal() {
     Text({r.x + 24, r.y + 40, r.w - 48, 34}, modal_.title, kHeading, th.text);
     Text({r.x + 24, r.y + 80, r.w - 48, th_ + 4}, modal_.text, kBody, th.sub, kLeft, false, true);
     block_input = false;
-    Rect ok{r.R() - 24 - 130, r.B() - 24 - 38, 130, 38}, cancel{ok.x - 10 - 110, ok.y, 110, 38};
+    float okw = std::max(130.f, TextWidth(modal_.ok, kBodyBold) + 36);
+    Rect ok{r.R() - 24 - okw, r.B() - 24 - 38, okw, 38}, cancel{ok.x - 10 - 110, ok.y, 110, 38};
     bool do_ok = false, do_cancel = false;
-    if (modal_.danger) {
+    if (modal_.hold) {   // fills while the mouse or Enter is held on it, drains when let go early
+        bool hv = Hover(ok), was = modal_press_; if (hv) hand = true;
+        if ((hv && pressed) || KeyPressed(VK_RETURN)) modal_press_ = true;
+        if (!(hv && down) && !(GetAsyncKeyState(VK_RETURN) & 0x8000)) modal_press_ = false;
+        modal_hold_ = std::clamp(modal_hold_ + (modal_press_ ? (was ? dt_ / 0.9f : 0.f) : -dt_ / 0.35f), 0.f, 1.f);
+        if (modal_press_ || modal_hold_ > 0) RequestFrame();
+        Fill(ok, Mix(th.card2, th.danger, hv ? 0.28f : 0.18f), 8);
+        PushClip({ok.x, ok.y, ok.w * modal_hold_, ok.h}); Fill(ok, th.danger, 8); PopClip();
+        Text(ok, modal_.ok, kBodyBold, Mix(Mix(th.danger, Hex(0xFFFFFF), 0.4f), Hex(0xFFFFFF), modal_hold_), kCenter);
+        do_ok = modal_hold_ >= 1;
+    } else if (modal_.danger) {
         bool hv = Hover(ok); if (hv) hand = true;
         Fill(ok, hv ? Mix(th.danger, Hex(0xFFFFFF), 0.12f) : th.danger, 8);
         Text(ok, modal_.ok, kBodyBold, Hex(0xFFFFFF), kCenter);
@@ -787,7 +822,7 @@ void Ui::DrawModal() {
     } else do_ok = Button(Id(L"modal-ok"), ok, modal_.ok, 0, true);
     if (!modal_.cancel.empty()) do_cancel = Button(Id(L"modal-cancel"), cancel, modal_.cancel);
     if (KeyPressed(VK_ESCAPE)) do_cancel = true;
-    if (KeyPressed(VK_RETURN)) do_ok = true;
+    if (KeyPressed(VK_RETURN) && !modal_.hold) do_ok = true;
     if (do_ok || do_cancel) {
         modal_open_ = false;
         auto cb = std::move(modal_.on_ok);

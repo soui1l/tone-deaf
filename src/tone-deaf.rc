@@ -27,7 +27,7 @@ BEGIN
     VALUE "Translation", 0x409, 1200
   END
 END
-// logo for the clip popup (src/overlay.cpp) and the sidebar
+// logo for the clip popup (src/overlay.cpp) and the top bar
 3 RCDATA "../assets/tone-deaf-256.png"
 // cat photos: peeking over the clips card (Home), hanging from the top of the window (status pill)
 5 RCDATA "../assets/cat-peek.png"
@@ -36,7 +36,7 @@ END
 7 RCDATA "../assets/splash-flowers.bin"
 8 RCDATA "../assets/splash-koi.bin"
 9 RCDATA "../assets/splash-eye.bin"
-// ASCII theme icons (window, taskbar, tray) and their sidebar logos (assets/make-theme-icons.py)
+// ASCII theme icons (window, taskbar, tray) and their top bar logos (assets/make-theme-icons.py)
 11 ICON "../assets/icon-flowers.ico"
 12 ICON "../assets/icon-koi.ico"
 13 ICON "../assets/icon-eye.ico"

@@ -27,6 +27,11 @@ Only test copies have it: a build into `dist` leaves the self-test out. Takes ab
 - editor export: two parts, 2× speed, crossfade, text, color filter, fade → right length, frame count, one audio track
 - library: import, metadata, thumbnail, rename (keeps favorite/tags), invalid names rejected, rescan after outside delete
 
+`--selftest-encoder <restarts> [display] [codec]` only restarts the encoder, over and over, the way a starting game does. It captures no
+screen (empty frames); the display number just picks the graphics card. On a laptop display 2 may be on the Intel chip, so the tests above
+never touch NVIDIA's encoder: run `--selftest-encoder 100 1 h264` in a few copies at once after changing how the encoder starts or stops.
+Exit code 0 and `encoder test: PASS` in tone-deaf.log = no crash and no stop over a second.
+
 `--selftest-library <out.txt>` runs only the folder and auto-delete checks, on files it makes in a temporary folder. It
 records nothing and takes a second, so it's fine while a game runs.
 
@@ -42,7 +47,7 @@ Last results (display 2, Intel UHD): Intel HEVC — all passed; CPU H.264 (`enco
 Start-Process build\dev\tone-deaf.exe -ArgumentList '--uishots', "$PWD\build\dev\shots" -Wait
 ```
 
-Renders every page, every settings tab and the hover sidebar off-screen to PNG files (no window appears), plus Home
+Renders every page, every settings tab and the top bar off-screen to PNG files (no window appears), plus Home
 before the first performance sample (the first-run state that crashed 0.1.0). It records a 5 s clip so the editor page
 shows real video. Point the test copy's `output_dir`/`screenshot_dir` at test folders so its library (and the Home and
 Clips shots) don't show your own clips.

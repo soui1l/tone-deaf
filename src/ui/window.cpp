@@ -1,4 +1,4 @@
-// The TAO window: sidebar navigation + pages. Created on demand; closing it releases every UI resource while the
+// The TAO window: a top bar with the pages as tabs, and the open page under it. Created on demand; closing it releases every UI resource while the
 // recorder keeps running in the tray.
 #include "pages.h"
 #include "cats.h"
@@ -9,7 +9,6 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
-#include <compressapi.h>   // the splash frames are LZMS-packed
 #include <psapi.h>
 #include <algorithm>
 #include <cmath>
@@ -28,11 +27,13 @@ std::wstring g_capture, g_captured;
 bool g_captured_ready = false, g_told_tray = false, g_ole = false;
 std::map<uint64_t, std::pair<float, float>> g_scroll;   // id -> (offset, content height)
 std::map<std::wstring, ComPtr<ID2D1Bitmap1>> g_thumbs;
-std::map<std::wstring, int64_t> g_thumb_miss;
-const float kSideFull = 220, kSideRail = 72;
+struct Miss { int64_t first, last; };
+std::map<std::wstring, Miss> g_thumb_miss;          // pictures that don't exist yet: since when, and when we last looked
+std::map<std::wstring, int64_t> g_reveal;           // pictures that just arrived: when the shimmer starts uncovering them
 ComPtr<ID2D1Bitmap1> g_logo, g_cats[2], g_bgpic;
 std::wstring g_bgpic_path;
 bool g_quick = false;   // the recorder panel under the status pill is open
+int64_t g_quick_t0 = 0;             // when it was opened (it grows out of the pill)
 std::vector<Rect> g_top_controls;   // clickable things in the top strip (the rest of it drags the window)
 int64_t g_opened_ms = 0;            // when the window opened (startup screen)
 int64_t g_page_t0 = 0;              // when the current page came on screen (page transition, title decode)
@@ -40,9 +41,9 @@ int g_shown_theme = -1;             // the ASCII theme on screen (a change repla
 bool g_active = true;               // this window's app is in front: animation runs only then
 int64_t g_settle_ms = 0;            // just left: running transitions may finish until then, so nothing freezes halfway
 bool g_held = false;                // a slider or colour is being dragged: its value is saved once, when it's let go
-int64_t g_blink_ms = 0;             // the sidebar eye's last blink
+int64_t g_blink_ms = 0;             // the logo eye's last blink
 std::function<void(Ui&)> g_test_page;   // test mode: drawn in place of the page
-const float kTopH = 48;
+const float kTopH = 56, kCaptionW = 3 * 46;   // the top bar, and the window buttons at its right end
 
 const page::NavItem kNav[page::kPageCount] = {
     {page::kHome, L"Home", icon::Home, L"home"},           {page::kClips, L"Clips", icon::Video, L"clips"},
@@ -57,6 +58,10 @@ uint32_t ParseHex(const std::wstring& s, uint32_t def) {
 }
 
 void Render();
+
+// Loading pictures shimmer in step, one pass every kSweepMs; a picture that arrives is uncovered by the next pass.
+const int64_t kSweepMs = 1100;
+int64_t NextSweep() { return (NowMs() / kSweepMs + 1) * kSweepMs; }
 
 LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     Ui& u = g_ui;
@@ -93,6 +98,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONDOWN: dip(l, &u.mx, &u.my); u.down = u.pressed = true; SetCapture(h); InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_LBUTTONDBLCLK: dip(l, &u.mx, &u.my); u.down = u.pressed = u.dbl = true; SetCapture(h); InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_LBUTTONUP: dip(l, &u.mx, &u.my); u.down = false; u.released = true; ReleaseCapture(); InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_CAPTURECHANGED: if ((HWND)l != h) u.down = false; return 0;   // Windows took the mouse mid-press (no button-up comes): a held delete must not go on
     case WM_RBUTTONUP: dip(l, &u.mx, &u.my); u.rpressed = true; InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_MOUSEWHEEL: u.wheel += GET_WHEEL_DELTA_WPARAM(w) / 120.f; InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
@@ -138,7 +144,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (L) return HTLEFT; if (R) return HTRIGHT; if (T) return HTTOP; if (B) return HTBOTTOM;
         }
         float x = pt.x / s, y = pt.y / s;
-        if (y < kTopH && x > kSideRail && !g_quick && !page::PreviewIsOpen()) {
+        if (y < kTopH && !g_quick && !page::PreviewIsOpen()) {
             for (auto& r : g_top_controls) if (r.Has(x, y)) return HTCLIENT;
             return HTCAPTION;   // empty top strip: drag the window (double-click maximizes)
         }
@@ -206,15 +212,12 @@ void ApplyWindowIcon(int theme) {
     SendMessageW(g_wnd, WM_SETICON, ICON_SMALL, (LPARAM)LoadImageW(inst, id, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
 }
 
-// Icon rail with a hairline edge; an accent bar slides to the open page. With "open on hover" it widens over the page
-// and shows the numbered page names. The eye at the top blinks now and then.
-void DrawSidebar(Ui& u, App& a, float w) {
-    Rect side{0, 0, w, u.Height()};
-    u.Fill(side, u.th.side);
-    u.Line(w - 0.5f, 0, w - 0.5f, u.Height(), u.th.line);
-    float label = std::clamp((w - kSideRail) / (kSideFull - kSideRail) * 1.6f - 0.6f, 0.f, 1.f);
-    u.PushClip(side);
-    Rect lg{(kSideRail - 40) / 2, 14, 40, 40};
+// The top bar's left side: the logo (its eye blinks now and then) and the pages as tabs, with a pill that glides to the
+// open one. In a narrow window the tabs are icons only. Returns where the tabs end.
+float DrawNav(Ui& u, App& a) {
+    u.Fill({0, 0, u.Width(), kTopH}, a.s.top_style == 2 ? u.th.card : u.th.side);
+    u.Line(0, kTopH - 0.5f, u.Width(), kTopH - 0.5f, u.th.line);
+    Rect lg{14, (kTopH - 32) / 2, 32, 32};
     if (ID2D1Bitmap* logo = Logo(u)) {
         u.Image(lg, logo, 1, true, 8);
         if (page::Alive(u)) {
@@ -222,15 +225,14 @@ void DrawSidebar(Ui& u, App& a, float w) {
             if (!g_blink_ms || now - g_blink_ms > 7000) g_blink_ms = now;
             float b = (now - g_blink_ms) / 90.f;   // 0..1 the lid closes, 1..2 it opens again
             if (b < 2) {
-                float k = b < 1 ? b : 2 - b, top = lg.y + 10, eh = 20 * k;
+                float k = b < 1 ? b : 2 - b, top = lg.y + 8, eh = 16 * k;
                 u.Fill({lg.x + 2, top, lg.w - 4, eh}, Hex(0x080E1F));
-                u.Line(lg.x + 3, top + eh, lg.R() - 3, top + eh, Hex(0x96B2F0), 1.2f);
+                u.Line(lg.x + 2, top + eh, lg.R() - 2, top + eh, Hex(0x96B2F0), 1.2f);
                 u.RequestFrame(16);
             } else u.RequestFrame((int)(7000 - (now - g_blink_ms)) + 5);
         }
     }
-    float ix = (kSideRail - 44) / 2, top_y = 72, bottom_y = u.Height() - 64 - 50 * 2, bar = -1;
-    // live icons: Games = the game running now (else the newest clip's game), Clips = the newest clip's thumbnail
+    // live icons (Custom theme): Games = the game running now (else the newest clip's game), Clips = the newest clip's thumbnail
     static int lib_ver = -1;
     static ClipInfo newest;
     static bool has_newest = false;
@@ -238,49 +240,40 @@ void DrawSidebar(Ui& u, App& a, float w) {
     std::wstring game_path;
     for (auto& g : a.s.profiles)
         if (!g.path.empty() && (a.current_game_exe.empty() ? has_newest && !newest.game.empty() && g.name == newest.game : _wcsicmp(g.exe.c_str(), a.current_game_exe.c_str()) == 0)) game_path = g.path;
-    for (int i = 0; i < page::kPageCount; i++) {
-        const auto& n = kNav[i];
+    std::vector<std::pair<const page::NavItem*, Rect>> tabs;
+    Rect track{58, (kTopH - 38) / 2, 8, 38};
+    for (auto& n : kNav) {
         if (a.s.hidden_nav.find(std::wstring(L"nav:") + n.key) != std::wstring::npos && n.p != g_page && n.p != page::kSettings) continue;
-        bool bottom = n.p == page::kSettings || n.p == page::kPerf;   // at the bottom of the sidebar
-        float& y = bottom ? bottom_y : top_y;
-        Rect hit{6, y, w - 12, 44};
-        bool on = g_page == n.p, hv = u.Hover(hit);
-        if (hv) { u.hand = true; if (label <= 0) u.Tooltip(n.name); }
-        float t = u.Anim(Ui::Id(n.key, 77), on ? 1.f : hv ? 0.6f : 0.f);
-        if (on) bar = y;
-        if (!on && t > 0) u.Fill({ix, y, label > 0 ? w - 2 * ix : 44, 44}, Alpha(u.th.hover, t), 10);
-        float nudge = on ? 0 : 2 * t;
-        Color ic = on ? (a.s.ui_theme < 3 ? u.th.accent : u.th.text) : Mix(u.th.faint, u.th.text, t * 0.8f);
-        ID2D1Bitmap* img = a.s.ui_theme < 3 ? nullptr : n.p == page::kGames ? page::ExeIcon(u, game_path) : n.p == page::kClips && has_newest && !newest.shot ? page::Thumb(u, newest.path) : nullptr;
-        if (img) u.Image({ix + 8 + nudge, y + 8, 28, 28}, img, on || hv ? 1.f : 0.6f, true, n.p == page::kClips ? 6 : 5);
-        else u.Icon({ix + nudge, y, 44, 44}, n.glyph, ic);
-        if (label > 0) {
-            wchar_t idx[8]; swprintf(idx, 8, L"%02d", i + 1);
-            u.Text({ix + 52, y, 26, 44}, idx, kLabel, Alpha(on ? u.th.accent : u.th.faint, label));
-            u.Text({ix + 80, y, kSideFull - ix - 88, 44}, n.name, on ? kBodyBold : kBody, Alpha(ic, label));
-        }
-        if (hv && u.pressed) page::Go(n.p);
-        y += 50;
+        float w = 50 + u.TextWidth(n.name, kBodyBold);
+        tabs.push_back({&n, {0, track.y, w, track.h}});
+        track.w += w;
     }
-    if (bar >= 0) { float by = u.Anim(Ui::Id(L"sb-bar"), bar, 18); u.Fill({0, by + 12, 2.5f, 20}, u.th.accent, 1); }
-    // recorder light at the bottom (words in its tooltip); a ring breathes out of it: slowly while replay listens,
-    // quicker while recording
-    bool rec = a.rec.Active() && !a.rec.Paused(), live = a.engine_on && a.s.replay && !a.replay_paused;
-    Color dot = a.replay_paused ? u.th.warn : a.rec.Active() ? (a.rec.Paused() ? u.th.warn : u.th.danger) : live ? u.th.ok : u.th.faint;
-    std::wstring st = a.replay_paused ? L"Paused" : a.rec.Active() ? (a.rec.Paused() ? L"Recording paused" : L"Recording " + FormatDuration(a.rec.Seconds()))
-                    : a.engine_on && a.s.replay ? L"Instant replay on: " + a.s.Hotkey(L"save") + L" saves " + std::to_wstring(a.Effective().seconds) + L" s"
-                    : L"Not recording";
-    Rect sr{6, u.Height() - 62, kSideRail - 12, 44};
-    if (u.Hover(sr)) u.Tooltip(st);
-    float cx = kSideRail / 2, cy = sr.y + 22;
-    if ((rec || live) && page::Alive(u)) {
-        float period = rec ? 1100.f : 2800.f, p = std::fmod((float)NowMs(), period) / period;
-        u.Circle(cx, cy, 5 + Ease(p) * 12, Alpha(dot, 0.5f * (1 - p)), false, 1.2f);
-        u.RequestFrame(u.th.motion == 2 ? 50 : 100);
+    bool names = track.R() + 400 + kCaptionW <= u.Width();   // 400: what the recorder's side needs
+    if (!names) track.w = 8 + 44.f * tabs.size();
+    u.Fill(track, u.th.card, 12); u.Stroke(track, u.th.line, 12);
+    float x = track.x + 4;
+    for (auto& [n, r] : tabs) {
+        r.x = x; if (!names) r.w = 44;
+        x += r.w;
+        if (n->p != g_page) continue;
+        float x0 = r.x, x1 = r.R();
+        u.Glide(Ui::Id(L"nav-pill"), &x0, &x1);
+        u.Fill({x0, r.y + 4, x1 - x0, r.h - 8}, Mix(u.th.card2, u.th.accent, 0.24f), 9);
     }
-    u.Circle(cx, cy, 4.5f, dot);
-    if (label > 0) u.Text({ix + 52, sr.y, kSideFull - ix - 60, 44}, st, kSmall, Alpha(u.th.sub, label));
-    u.PopClip();
+    for (auto& [n, r] : tabs) {
+        g_top_controls.push_back(r);
+        bool on = n->p == g_page, hv = u.Hover(r);
+        if (hv) { u.hand = true; if (!names) u.Tooltip(n->name); }
+        float t = u.Anim(Ui::Id(n->key, 77), on || hv ? 1.f : 0.f);
+        Color c = Mix(u.th.sub, u.th.text, t);
+        Rect ic{r.x + (names ? 10 : 12), r.y + 9, 20, 20};
+        ID2D1Bitmap* img = a.s.ui_theme < 3 ? nullptr : n->p == page::kGames ? page::ExeIcon(u, game_path) : n->p == page::kClips && has_newest && !newest.shot ? page::Thumb(u, newest.path) : nullptr;
+        if (img) u.Image(ic, img, on || hv ? 1.f : 0.6f, true, 5);
+        else u.Icon(ic, n->glyph, on ? u.th.accent : c);
+        if (names) u.Text({r.x + 37, r.y, r.w - 37, r.h}, n->name, on ? kBodyBold : kBody, c);
+        if (hv && u.pressed) page::Go(n->p);
+    }
+    return track.R();
 }
 
 // Changes made from the quick panel apply at once (unless they'd cut a running recording short: then the Apply bar).
@@ -291,7 +284,10 @@ void QuickCommit(App& a) {
 
 void DrawQuickPanel(Ui& u, App& a, Rect pill) {
     const float w = 420, h = 16 + 44 + 96 + 48 * 3 + 44 * 2 + 12;
-    Rect r{pill.x, pill.B() + 8, w, h};
+    Rect r{std::min(pill.x, u.Width() - w - 16), pill.B() + 8, w, h};
+    float grow = u.th.motion ? Ease((NowMs() - g_quick_t0) / 200.f) : 1.f;
+    if (grow < 1) u.RequestFrame();
+    u.PushGrow(pill.x + pill.w / 2, pill.B(), grow);
     u.Fill({r.x, r.y + 8, r.w, r.h}, Hex(0, 0.5f), 16);
     u.Fill(r, u.th.card, 16); u.Stroke(r, u.th.line, 16);
     float px = r.x + 18, pw = w - 36, ry = r.y + 16, right = r.R() - 18;
@@ -352,12 +348,13 @@ void DrawQuickPanel(Ui& u, App& a, Rect pill) {
     };
     link(icon::Audio, L"Audio sources", 1);
     link(icon::Settings, L"Recorder settings", 0);
+    u.PopGrow();
     if ((u.pressed && !r.Has(u.mx, u.my) && !pill.Has(u.mx, u.my) && !u.ModalOpen()) || u.KeyPressed(VK_ESCAPE)) g_quick = false;
 }
 
 // Minimize / maximize / close at the top right (there's no Windows title bar).
 void DrawCaptionButtons(Ui& u) {
-    const float bw = 46, bh = 34;
+    const float bw = kCaptionW / 3, bh = kTopH - 1;
     const wchar_t glyphs[3] = {0xE921, (wchar_t)(IsZoomed(g_wnd) ? 0xE923 : 0xE922), 0xE8BB};
     for (int i = 0; i < 3; i++) {
         Rect r{u.Width() - bw * (3 - i), 0, bw, bh};
@@ -385,27 +382,13 @@ struct SplashAnim { int cols = 0, rows = 0, frames = 0; std::vector<D2D1_COLOR_F
 bool LoadSplash() {
     if (g_anim.data) return true;
     int theme = TheApp().s.ui_theme;
-    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(7 + (theme < 3 ? theme : 0)), (LPCWSTR)RT_RCDATA);   // flowers, koi, eye
-    const BYTE* src = r ? (const BYTE*)LockResource(LoadResource(nullptr, r)) : nullptr;
-    DECOMPRESSOR_HANDLE h = nullptr;
-    if (!src || !CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &h)) return false;
-    DWORD n = SizeofResource(nullptr, r);
-    SIZE_T need = 0;
-    Decompress(h, (PVOID)src, n, nullptr, 0, &need);   // asks for the unpacked size
-    g_anim.raw.resize(need);
-    bool ok = need > 28 && Decompress(h, (PVOID)src, n, g_anim.raw.data(), need, &need);
-    CloseDecompressor(h);
-    const uint8_t* p = g_anim.raw.data();
-    if (!ok || memcmp(p, "TDA1", 4)) { std::vector<uint8_t>().swap(g_anim.raw); return false; }
-    uint16_t v[4]; memcpy(v, p + 4, sizeof v);
-    g_anim.cols = v[0]; g_anim.rows = v[1]; g_anim.frames = v[2];
-    size_t off = 12;
+    AsciiArt a;
+    if (!LoadArt(theme < 3 ? theme : 0, &a)) return false;
+    g_anim.cols = a.cols; g_anim.rows = a.rows; g_anim.frames = a.frames;
     g_anim.pal.clear();
-    for (int i = 0; i < v[3]; i++, off += 3) g_anim.pal.push_back({p[off] / 255.f, p[off + 1] / 255.f, p[off + 2] / 255.f, 1});
-    for (int i = 0; i < 16; i++) g_anim.glyph[i] = p[off + i];
-    off += 16;
-    if (!g_anim.frames || g_anim.pal.empty() || off + (size_t)g_anim.frames * g_anim.cols * g_anim.rows * 2 > g_anim.raw.size()) { std::vector<uint8_t>().swap(g_anim.raw); return false; }
-    g_anim.data = p + off;
+    for (uint32_t c : a.pal) g_anim.pal.push_back({(c >> 16) / 255.f, (c >> 8 & 255) / 255.f, (c & 255) / 255.f, 1});
+    std::copy(a.glyph, a.glyph + 16, g_anim.glyph);
+    g_anim.raw = std::move(a.raw); g_anim.data = a.data;   // moving a vector keeps its memory where it is
     return true;
 }
 void FreeSplash() { g_anim.data = nullptr; std::vector<uint8_t>().swap(g_anim.raw); g_anim.sheet.Reset(); g_anim.batch.Reset(); }
@@ -487,37 +470,18 @@ void DrawSplash(Ui& u) {
     }
 }
 
-// Top left: what tone deaf is recording (click: the quick panel), the clip length and save key as key caps, and the
-// last second of sound as thin bars.
+// The top bar's right side: the recorder's light and what it's recording (click: the quick panel), the clip length and save
+// key as key caps, and the last second of sound as thin bars. What doesn't fit between the tabs and the window buttons is left out.
 void DrawStatusBar(Ui& u, App& a, float left) {
     bool game_mode = g_draft.source == L"window";
     std::wstring status = !a.engine_on || !a.s.replay ? L"Replay off" : !a.current_game.empty() ? a.current_game
                         : game_mode ? L"Waiting for a game" : L"Recording the screen";
-    float y = 8, h = 32;
-    int style = a.s.top_style;   // 0 pill, 1 a cat hangs down from the top of the window at the pill's left end, 2 one bar across the whole top
-    bool cat = style == 1;
-    if (style == 2) u.Fill({left + 8, -20, u.Width() - left - 8 - 146, kTopH - 2 + 20}, u.th.card, 14);   // only its bottom corners show
-    const float cat_h = 44, cat_w = cat_h * 198 / 128;   // the photo's own proportions
-    Rect pill{left + (cat ? 8 + cat_w - 16 : 16.f), y, std::min(280.f, u.TextWidth(status, kBody) + (cat ? 40.f : 54.f)), h};
-    bool hv = u.Hover(pill);
-    if (hv) { u.hand = true; u.Tooltip(L"Recorder"); }
-    if (style != 2 || hv || g_quick) {
-        u.Fill(pill, g_quick || hv ? u.th.hover : cat ? Hex(0x1E1E24) : Alpha(u.th.card, 0.92f), cat ? h / 2 : 10);
-        if (!cat) u.Stroke(pill, g_quick ? Alpha(u.th.accent, 0.7f) : u.th.line, 10);
-    }
-    if (cat) {
-        if (ID2D1Bitmap* b = page::CatPhoto(u, 6)) u.Image({left + 8, 0, cat_w, cat_h}, b, 1, false);   // hangs from the window's top edge, over the pill's end
-        u.Text({pill.x + 22, y, pill.w - 28, h}, status, kBody, u.th.text);
-    } else {
-        u.Icon({pill.x + 8, y, 28, h}, game_mode || !a.current_game.empty() ? icon::Game : icon::Monitor, !a.current_game.empty() ? u.th.ok : u.th.sub, kIconSmall);
-        u.Text({pill.x + 38, y, pill.w - 46, h}, status, kBody, u.th.text);
-    }
-    if (hv && u.pressed) g_quick = !g_quick;
-    g_top_controls.push_back(pill);
-    float cx = pill.R() + 16;
+    bool rec = a.rec.Active() && !a.rec.Paused(), live = a.engine_on && a.s.replay && !a.replay_paused;
+    Color dot = a.replay_paused ? u.th.warn : a.rec.Active() ? (a.rec.Paused() ? u.th.warn : u.th.danger) : live ? u.th.ok : u.th.faint;
+    const float h = 32, y = (kTopH - h) / 2;
+    bool cat = a.s.top_style == 1;   // a cat hangs down from the top of the window at the pill's left end
+    const float cat_h = 48, cat_w = cat_h * 198 / 128;   // the photo's own proportions
     std::wstring clip = L"CLIP " + std::to_wstring(a.Effective().seconds) + L"S";
-    u.Text({cx, y, 120, h}, clip, kLabel, u.th.sub);
-    cx += u.TextWidth(clip, kLabel) + 10;
     std::vector<std::wstring> keys;   // "Alt+F11" -> [ALT] [F11]  ("Num+" keeps its plus)
     std::wstring hk = a.s.Hotkey(L"save");
     for (size_t p = 0; p < hk.size();) {
@@ -526,15 +490,49 @@ void DrawStatusBar(Ui& u, App& a, float left) {
         if (q == p && !keys.empty()) { keys.back() += L"+"; p = q + 1; continue; }
         keys.push_back(hk.substr(p, q - p)); p = q + 1;
     }
+    float clip_w = u.TextWidth(clip, kLabel) + 10, hint_w = 16 + clip_w;
+    std::vector<float> key_w;
     for (auto& k : keys) {
         for (auto& ch : k) ch = (wchar_t)towupper(ch);
-        float kw = std::max(30.f, u.TextWidth(k, kLabel) + 16);
-        Rect kr{cx, y + 4, kw, h - 8};
-        u.Fill(kr, u.th.card2, 6); u.Stroke(kr, u.th.line, 6);
-        u.Text(kr, k, kLabel, u.th.text, kCenter);
-        cx += kw + 5;
+        key_w.push_back(std::max(30.f, u.TextWidth(k, kLabel) + 16));
+        hint_w += key_w.back() + 5;
     }
-    if (a.engine_on) {   // desktop + mic level over the last second
+    const float bars_w = 12 + 18 * 4, lead = cat ? cat_w - 16 : 0, tx = cat ? 42.f : 32.f, right = u.Width() - kCaptionW - 16;
+    float room = right - left - 24 - lead, pw = std::min({280.f, room, u.TextWidth(status, kBody) + tx + 14});
+    bool hint = pw + hint_w <= room, bars = a.engine_on && hint && pw + hint_w + bars_w <= room;
+    Rect pill{right - pw - (hint ? hint_w : 0) - (bars ? bars_w : 0), y, pw, h};
+    bool hv = u.Hover(pill);
+    if (hv) {
+        u.hand = true;
+        u.Tooltip(a.replay_paused ? L"Paused" : a.rec.Active() ? (a.rec.Paused() ? L"Recording paused" : L"Recording " + FormatDuration(a.rec.Seconds()))
+                  : live ? L"Instant replay on: " + a.s.Hotkey(L"save") + L" saves " + std::to_wstring(a.Effective().seconds) + L" s" : L"Not recording");
+    }
+    u.Fill(pill, g_quick || hv ? u.th.hover : u.th.card, cat ? h / 2 : 10);
+    if (!cat) u.Stroke(pill, g_quick ? Alpha(u.th.accent, 0.7f) : u.th.line, 10);
+    // the recorder light; a ring breathes out of it: slowly while replay listens, quicker while recording
+    float dx = pill.x + tx - 14, dy = y + h / 2;
+    if ((rec || live) && page::Alive(u)) {
+        float period = rec ? 1100.f : 2800.f, p = std::fmod((float)NowMs(), period) / period;
+        u.Circle(dx, dy, 4 + Ease(p) * 7, Alpha(dot, 0.5f * (1 - p)), false, 1.2f);
+        u.RequestFrame(u.th.motion == 2 ? 50 : 100);
+    }
+    u.Circle(dx, dy, 3.5f, dot);
+    if (cat) if (ID2D1Bitmap* b = page::CatPhoto(u, 6)) u.Image({pill.x - lead, 0, cat_w, cat_h}, b, 1, false);   // hangs from the window's top edge, over the pill's end
+    u.Text({pill.x + tx, y, pill.w - tx - 8, h}, status, kBody, u.th.text);
+    if (hv && u.pressed) { g_quick = !g_quick; g_quick_t0 = NowMs(); }
+    g_top_controls.push_back(pill);
+    float cx = pill.R() + 16;
+    if (hint) {
+        u.Text({cx, y, clip_w, h}, clip, kLabel, u.th.sub);
+        cx += clip_w;
+        for (size_t i = 0; i < keys.size(); i++) {
+            Rect kr{cx, y + 4, key_w[i], h - 8};
+            u.Fill(kr, u.th.card2, 6); u.Stroke(kr, u.th.line, 6);
+            u.Text(kr, keys[i], kLabel, u.th.text, kCenter);
+            cx += key_w[i] + 5;
+        }
+    }
+    if (bars) {   // desktop + mic level over the last second
         static float hist[18] = {};
         static int64_t last = 0;
         if (NowMs() - last >= 55) { last = NowMs(); memmove(hist, hist + 1, sizeof hist - sizeof *hist); hist[17] = std::max(a.sys.level.load(), a.mic.level.load()); }
@@ -591,18 +589,8 @@ void Render() {
     } else if (custom && a.s.bg_gradient) u.Gradient({0, 0, u.Width(), u.Height()}, u.th.bg, Mix(u.th.bg, u.th.accent, 0.22f), 0, true);
     if (a.s.ui_ascii && !bgpic) {   // the drifting ASCII field; it only moves while this window is in front
         u.AsciiField({0, 0, u.Width(), u.Height()}, 0.4f, alive);
-        u.Gradient({kSideRail, 0, u.Width() - kSideRail, u.Height()}, Alpha(u.th.bg, 0.95f), Alpha(u.th.bg, 0.1f));   // fades out toward the text side: texture at the edge, never behind words
+        u.Gradient({0, 0, u.Width(), u.Height()}, Alpha(u.th.bg, 0.95f), Alpha(u.th.bg, 0.1f));   // fades out toward the text side: texture at the edge, never behind words
         if (alive) u.RequestFrame(u.th.motion == 2 ? 125 : 250);
-    }
-    // Icon rail; with "open on hover" it slides open over the page while the mouse is on it.
-    bool hover = a.s.sidebar_hover;
-    float side = kSideRail;
-    bool over_side = false;
-    if (hover) {
-        static bool open = false;
-        open = u.mx >= 0 && u.mx < (open ? kSideFull : kSideRail);
-        side = u.Anim(Ui::Id(L"sb-open"), open ? kSideFull : kSideRail, 16);
-        over_side = open;
     }
     // The quick panel and the clip preview sit above the page: the page ignores the mouse while one is open.
     g_top_controls.clear();
@@ -611,12 +599,10 @@ void Render() {
     if (splash) u.block_input = true;   // the startup screen is on top
     bool above = g_quick || page::PreviewIsOpen();
     if (above) u.top_layer = 9;
-    if (!hover) DrawSidebar(u, a, side);
-    Rect area{kSideRail, 48, u.Width() - kSideRail, u.Height() - 48};   // the top 48 px hold the status pill
+    float tabs_end = DrawNav(u, a);
+    Rect area{0, kTopH, u.Width(), u.Height() - kTopH};
     page::Ctx c{u, a, area, g_draft};
     if (g_held && !u.active) { g_held = false; page::Commit(c); }   // let go
-    bool blocked = u.block_input;
-    u.block_input = blocked || over_side;   // the open sidebar covers the page: the page mustn't react under it
     static int shown = -1;   // page transition: the new page rises 14 px and fades in
     if (shown != (int)g_page) { if (shown == page::kEditor) page::EditorRelease(); shown = (int)g_page; g_page_t0 = NowMs(); }
     float pk = u.th.motion ? Ease((NowMs() - g_page_t0) / 300.f) : 1.f;
@@ -635,14 +621,12 @@ void Render() {
     u.layer = 0;
     DrawPendingBar(u, a, area);
     u.layer = page::PreviewIsOpen() ? 0 : 9;
-    DrawStatusBar(u, a, kSideRail);
+    DrawStatusBar(u, a, tabs_end);
     u.layer = 9;
     DrawCaptionButtons(u);
     if (page::PreviewIsOpen()) page::PreviewDraw(u);
     u.layer = 0;
     if (above && !g_quick && !page::PreviewIsOpen()) u.top_layer = 0;
-    u.block_input = blocked;
-    if (hover) DrawSidebar(u, a, side);
     if (splash) { u.layer = 9; DrawSplash(u); u.layer = 0; }
     u.block_input = pre_block;
     u.EndFrame();
@@ -676,6 +660,7 @@ struct DropSource : IDropSource {
 
 void OpenMainWindow(int pg) {
     if (AppReady() && TheApp().tray) { LinkOpenUi(TheApp(), pg, L""); return; }   // recorder: the window is its own process
+    if (pg >= kSettingsAt) { page::SettingsTab(pg - kSettingsAt); pg = page::kSettings; }
     if (pg >= 0 && pg < page::kPageCount) g_page = (page::Page)pg;
     if (g_wnd) {
         if (IsIconic(g_wnd)) ShowWindow(g_wnd, SW_RESTORE);
@@ -719,7 +704,7 @@ void OpenMainWindow(int pg) {
 bool MainWindowOpen() { return g_wnd != nullptr; }
 bool MainWindowInFront() { return g_wnd && g_active; }
 void MainWindowRefresh() { if (g_wnd) InvalidateRect(g_wnd, nullptr, FALSE); }
-void MainWindowThumbChanged(const std::wstring& clip) { g_thumbs.erase(clip); g_thumb_miss.erase(clip); }
+void MainWindowThumbChanged(const std::wstring& clip) { g_thumbs.erase(clip); if (g_thumb_miss.erase(clip)) g_reveal[clip] = NextSweep(); }
 void CloseMainWindow() {
     if (AppReady() && TheApp().tray) { if (TheApp().ui_proc) LinkSend(true, kCmdQuit, L""); return; }
     if (g_wnd) DestroyWindow(g_wnd);
@@ -945,19 +930,47 @@ ID2D1Bitmap* Thumb(Ui& u, const std::wstring& clip) {
     auto it = g_thumbs.find(clip);
     if (it != g_thumbs.end()) return it->second.Get();
     auto miss = g_thumb_miss.find(clip);
-    if (miss != g_thumb_miss.end() && NowMs() - miss->second < 1500) return nullptr;
+    if (miss != g_thumb_miss.end() && NowMs() - miss->second.last < 1500) return nullptr;
     std::wstring t = Library::Get().ThumbPath(clip);
-    if (t.empty()) { g_thumb_miss[clip] = NowMs(); u.RequestFrame(1600); return nullptr; }
+    if (t.empty()) { g_thumb_miss.try_emplace(clip, Miss{NowMs(), 0}).first->second.last = NowMs(); u.RequestFrame(1600); return nullptr; }
     if (g_thumbs.size() > 400) g_thumbs.clear();
     auto b = u.LoadBitmap(t, 0);
     g_thumbs[clip] = b;
-    g_thumb_miss.erase(clip);
+    if (g_thumb_miss.erase(clip)) g_reveal[clip] = NextSweep();
     return b.Get();
+}
+
+// A clip's picture in its card (zoom 0..1: it leans in on hover). While there is none yet a shimmer passes over the
+// card, and the pass after it arrives uncovers it. Given up on after 10 s (an unreadable file): just the icon, still.
+void ThumbCard(Ui& u, Rect t, const std::wstring& clip, wchar_t glyph, float radius, float zoom) {
+    u.Fill(t, u.th.card2, radius);
+    ID2D1Bitmap* b = Thumb(u, clip);
+    int64_t now = NowMs();
+    float p = -1;   // how far the shimmer is across the card
+    auto rv = g_reveal.find(clip);
+    if (rv != g_reveal.end() && (!u.th.motion || now - rv->second >= kSweepMs)) { g_reveal.erase(rv); rv = g_reveal.end(); }
+    bool uncover = b && rv != g_reveal.end();
+    if (uncover && now < rv->second) b = nullptr;   // the pass before it
+    auto miss = g_thumb_miss.find(clip);
+    if (Alive(u) && (uncover || (miss != g_thumb_miss.end() && now - miss->second.first < 10000))) p = now % kSweepMs / (float)kSweepMs;
+    float bw = t.w * 0.45f, bx = t.x - bw + p * (t.w + bw);
+    if (b) {
+        float gx = t.w * 0.035f * zoom, gy = t.h * 0.035f * zoom;
+        u.PushClip(uncover && p >= 0 ? Rect{t.x, t.y, std::clamp(bx + bw / 2 - t.x, 0.f, t.w), t.h} : t);
+        u.Image({t.x - gx, t.y - gy, t.w + 2 * gx, t.h + 2 * gy}, b, 1, true, radius);
+        u.PopClip();
+    } else if (glyph) u.Icon(t, glyph, u.th.faint, kIconBig);
+    if (p < 0) return;
+    u.PushClip(t);
+    Color hi = Alpha(u.th.text, 0.14f), lo = Alpha(u.th.text, 0);
+    u.Gradient({bx, t.y, bw / 2, t.h}, lo, hi); u.Gradient({bx + bw / 2, t.y, bw / 2, t.h}, hi, lo);
+    u.PopClip();
+    u.RequestFrame();
 }
 
 
 ID2D1Bitmap* CatPhoto(Ui& u, int res) { auto& b = g_cats[res == 6]; if (!b) b = u.LoadBitmapRes(res); return b.Get(); }
-void DropBitmaps() { g_thumbs.clear(); g_thumb_miss.clear(); g_logo.Reset(); g_cats[0].Reset(); g_cats[1].Reset(); g_bgpic.Reset(); g_bgpic_path.clear(); g_quick = false; FreeSplash(); g_shown_theme = -1; }
+void DropBitmaps() { g_thumbs.clear(); g_thumb_miss.clear(); g_reveal.clear(); g_logo.Reset(); g_cats[0].Reset(); g_cats[1].Reset(); g_bgpic.Reset(); g_bgpic_path.clear(); g_quick = false; FreeSplash(); g_shown_theme = -1; }
 
 bool NeedsRestart(const Settings& o, const Settings& s) {
     return o.fps != s.fps || o.width != s.width || o.height != s.height || o.video_kbps != s.video_kbps || o.keyframe_sec != s.keyframe_sec ||
@@ -1153,7 +1166,11 @@ void RenderPageShots(const std::wstring& dir, const std::wstring& clip, const st
         if (p == page::kEditor && !clip.empty()) page::EditorOpen(clip);
         shoot(L"page" + std::to_wstring(p) + L"_" + page::Nav()[p].key, p == page::kEditor ? 90 : 12);
         if (p == page::kEditor && !clip.empty())
+            {
             for (int t = 1; t < 5; t++) { page::EditorSetTab(t); shoot(L"editor_tab" + std::to_wstring(t), 6); }
+            shoot(L"editor_export", 2); g_ui.mx = g_ui.Width() - 200; g_ui.my = 300; g_ui.wheel = -20; shoot(L"editor_export", 8); g_ui.mx = g_ui.my = -1;   // scrolled down to the button
+            page::EditorExportPreview(true); shoot(L"editor_export_turning", 1); shoot(L"editor_exporting", 8); page::EditorExportPreview(false);
+        }
         if (p == page::kSettings)
             for (int t = 1; t < page::kSettingsTabs; t++) { page::SettingsTab(t); shoot(L"settings_tab" + std::to_wstring(t), 8); }
         if (p == page::kSettings) page::SettingsTab(0);
@@ -1188,14 +1205,14 @@ void RenderPageShots(const std::wstring& dir, const std::wstring& clip, const st
         auto exists = [](const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; };
         std::wstring dir = keep.out_dir + L"\\", folder = dir + L"0 uishots", old = dir + L"uishots old.mp4";
         g_page = page::kClips; shoot(L"storage_clips", 4);
-        tap(175, 191, L"storage_folder_list"); tap(175, 266, L"storage_folder_new");   // "New folder..." (the copy has no folders yet)
-        g_ui.chars = L"0 uishots"; shoot(L"storage_folder_typed", 1); tap(490, 445, L"storage_folder_named");   // its safe box
+        tap(850, 151, L"storage_folder_list"); tap(850, 226, L"storage_folder_new");   // "New folder..." (the copy has no folders yet)
+        g_ui.chars = L"0 uishots"; shoot(L"storage_folder_typed", 1); tap(454, 449, L"storage_folder_named");   // its safe box
         g_ui.keys = {VK_RETURN}; shoot(L"storage_folder_made", 4);
         bool made = exists(folder) && L.FolderSafe(L"0 uishots");
-        tap(175, 191, L"storage_folder_list2"); tap(175, 266, L"storage_folder_open");
+        tap(850, 151, L"storage_folder_list2"); tap(850, 226, L"storage_folder_open");
         DeleteFileW((folder + L"\\.tone-deaf-safe").c_str()); RemoveDirectoryW(folder.c_str());
         Log("uishots: folders %s", made ? "PASS" : "FAIL: New folder didn't make a safe folder");
-        // a clip from 60 days ago, and "older than 1 month": asks; Esc keeps it, Enter deletes it
+        // a clip from 60 days ago, and "older than 1 month": asks; Esc keeps it, so does letting go early, holding the button deletes it
         HANDLE h = CreateFileW(old.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
         FILETIME ft; GetSystemTimeAsFileTime(&ft);
         int64_t t = (((int64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 60 * 864000000000LL;
@@ -1205,24 +1222,24 @@ void RenderPageShots(const std::wstring& dir, const std::wstring& clip, const st
         st.cleanup = true; st.cleanup_days = st.cleanup_unopened = 0; st.cleanup_gb = 175; g_draft = st;
         size_t before = L.All().size();
         g_page = page::kSettings; page::SettingsTab(4); shoot(L"storage_rules", 6);
-        tap(1150, 675, L"storage_ages"); tap(1150, 505, L"storage_confirm");
+        tap(1100, 683, L"storage_ages"); tap(1100, 513, L"storage_confirm");
         bool asked = g_ui.ModalOpen() && exists(old);
         g_ui.keys = {VK_ESCAPE}; shoot(L"storage_cancelled", 3);
         bool kept = exists(old) && !TheApp().s.cleanup_days;
-        tap(1150, 675, L"storage_ages2"); tap(1150, 505, L"storage_confirm2");
-        g_ui.keys = {VK_RETURN}; shoot(L"storage_deleted", 4);
+        tap(1100, 683, L"storage_ages2"); tap(1100, 513, L"storage_confirm2");
+        auto hold = [&](int frames, const wchar_t* name) { g_ui.mx = 792; g_ui.my = 467; g_ui.pressed = g_ui.down = true; shoot(name, frames); g_ui.down = false; };
+        hold(6, L"storage_hold_early"); shoot(L"storage_hold_drained", 5);   // let go halfway: nothing happens
+        bool early = g_ui.ModalOpen() && exists(old);
+        hold(14, L"storage_hold"); shoot(L"storage_deleted", 4);
         bool gone = !exists(old) && TheApp().s.cleanup_days == 30 && L.All().size() == before - 1;
-        Log("uishots: auto-delete %s (asked %d, Esc kept it %d, Enter deleted only it %d)", asked && kept && gone ? "PASS" : "FAIL", asked, kept, gone);
+        Log("uishots: auto-delete %s (asked %d, Esc kept it %d, letting go early kept it %d, holding deleted only it %d)", asked && kept && early && gone ? "PASS" : "FAIL", asked, kept, early, gone);
         DeleteFileW(old.c_str());
         g_ui.mx = g_ui.my = -1;
         TheApp().Apply(keep); g_draft = keep; page::SettingsTab(0);
         g_ui.test_dpi = 0; g_ui.Resize();
     }
-    {   // the clip bot section, as only the owner's PC shows it
-        g_page = page::kSettings; page::SettingsTab(9); page::SettingsOwnerPreview(true);
-        SetWindowPos(g_wnd, nullptr, 0, 0, 1320, 1900, SWP_NOMOVE | SWP_NOZORDER);   // the whole section
-        shoot(L"settings_discord_owner", 6);
-        SetWindowPos(g_wnd, nullptr, 0, 0, 1320, 860, SWP_NOMOVE | SWP_NOZORDER);
+    {   // the Discord page, as only the bot's owner's PC shows it
+        g_page = page::kSettings; page::SettingsTab(9); page::SettingsOwnerPreview(true); shoot(L"settings_discord_owner", 6);
         page::SettingsOwnerPreview(false); page::SettingsTab(0);
     }
     {   // Overlay tab with the keyboard + mouse in clips card switched on (it sits below the first screen: render tall)
@@ -1248,8 +1265,24 @@ void RenderPageShots(const std::wstring& dir, const std::wstring& clip, const st
         g_ui.test_dpi = 0; g_ui.Resize(); g_test_page = nullptr;
     }
     g_page = page::kSettings; page::SettingsTab(5); g_page_t0 = 0;
-    g_ui.mx = 45; for (int f = 0; f < 4; f++) { g_ui.my = 94.f + 50 * f; shoot(L"icon_hover_" + std::to_wstring(f), 4); }   // each sidebar icon pointed at
-    g_ui.mx = g_ui.my = -1;
+    g_ui.test_dpi = 96; g_ui.Resize();   // the window as wide as it opens: tabs with names
+    page::Go(page::kHome); shoot(L"nav_home", 8);
+    {   // as it looks while replay runs: the light, a game's name, the sound bars
+        App& a = TheApp(); bool on = a.engine_on; auto game = a.current_game;
+        a.engine_on = true; a.current_game = L"Synthetic"; shoot(L"nav_live", 3);
+        a.current_game = L"A game with a very long name indeed"; shoot(L"nav_live_long", 2);
+        a.engine_on = on; a.current_game = game;
+    }
+    page::Go(page::kSettings); shoot(L"nav_glide", 1);   // the pill on its way from Home to Settings: long, its front edge ahead
+    g_ui.test_dpi = 129; g_ui.Resize(); shoot(L"nav_narrow", 4); g_ui.test_dpi = 0; g_ui.Resize();   // the narrowest it gets (980): icons only
+    page::SettingsTab(5); g_page_t0 = 0; shoot(L"toggle", 4);   // "Show overlay" switching: the knob stretched on its way
+    { bool& on = TheApp().s.overlay; bool was = on; on = !was; shoot(L"toggle_squash", 1); on = was; }
+    g_page = page::kHome; shoot(L"skeleton", 2);
+    {   // pictures arriving, each card a little later than the one before
+        auto cl = Library::Get().Recent(6, true);
+        for (size_t i = 0; i < cl.size(); i++) g_reveal[cl[i].path] = i < 5 ? NowMs() / kSweepMs * kSweepMs : NextSweep();
+        shoot(L"skeleton_sweep", 3); g_reveal.clear();
+    }
     page::SettingsTab(0);
     g_page = page::kHome; g_opened_ms = NowMs() - 2900; shoot(L"splash", 2); g_opened_ms = 0;   // the startup screen, bouquet in bloom and the name decoded
     for (int t = 1; t <= 2 && theme < 0; t++) {   // the koi and eye themes: their splash and Home
@@ -1258,7 +1291,8 @@ void RenderPageShots(const std::wstring& dir, const std::wstring& clip, const st
         shoot(L"home_theme" + std::to_wstring(t), 6);
         TheApp().s.ui_theme = was; g_shown_theme = was; g_logo.Reset(); FreeSplash();
     }
-    g_quick = true; shoot(L"quick_panel", 8); g_quick = false;   // the recorder panel under the status pill
+    g_quick = true; g_quick_t0 = NowMs() - 40; shoot(L"quick_growing", 1);   // on its way out of the pill
+    shoot(L"quick_panel", 8); g_quick = false;   // the recorder panel under the status pill
     {   // cat variants (previews for the user to pick from)
         Settings& st = TheApp().s; int ts = st.top_style, hc = st.home_cat;
         st.top_style = 1; st.home_cat = 1; shoot(L"preview_cat_top_and_card", 6);
@@ -1267,16 +1301,11 @@ void RenderPageShots(const std::wstring& dir, const std::wstring& clip, const st
     }
     PopupMenuImage({{11, L"Rename", icon::Rename}, {13, L"Delete", icon::Delete, L"Del", false, true}, {1, L"Edit", icon::Edit},
                     {5, L"Move to folder...", icon::MoveTo}, {3, L"Show in folder", icon::Folder}, {4, L"Copy", icon::Copy, L"Ctrl+C"}}, dir + L"\\menu_clip.png");
+    PopupMenuImage({{11, L"Rename", icon::Rename}, {13, L"Delete", icon::Delete, L"Del", false, true}, {1, L"Edit", icon::Edit}}, dir + L"\\menu_growing.png", 0.5f);
     PopupMenuImage({{100, L"Best of", icon::Shield}, {101, L"Funny", icon::Folder}, {0, L"", 0, L"", true}, {1, L"New folder...", icon::Add}, {2, L"Out of its folder", icon::Back}}, dir + L"\\menu_move.png");
     PopupMenuImage({{1, L"Open tone deaf", 0xE80F}, {0, L"", 0, L"", true}, {2, L"Save last 30 s", 0xE74E, L"Alt+F11"}, {3, L"Start recording", 0xE7C8, L"Ctrl+Alt+F9"},
                     {4, L"Take screenshot", 0xE722, L"Alt+F8"}, {5, L"Open clips folder", 0xE8B7}, {0, L"", 0, L"", true}, {6, L"Exit tone deaf", 0xE7E8}}, dir + L"\\menu_tray.png");
     if (!clip.empty()) { page::PreviewOpen(clip); shoot(L"clip_preview", 20); page::PreviewClose(); }
-    // hover sidebar, opened (mouse over the rail) on the Home page
-    App& a = TheApp(); bool was = a.s.sidebar_hover;
-    a.s.sidebar_hover = true; g_page = page::kHome; g_ui.mx = 30; g_ui.my = 300;
-    shoot(L"sidebar_hover_open", 14);
-    g_ui.mx = g_ui.my = -1; shoot(L"sidebar_hover_closed", 14);
-    a.s.sidebar_hover = was;
     page::EditorRelease();
     mem(L"editor released");
     DestroyWindow(g_wnd);

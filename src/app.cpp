@@ -4,37 +4,17 @@
 //   TAO.exe --minimized                start in the tray (used by "Launch on Windows startup")
 //   TAO.exe --bench <sec> <out.json>   headless: record N seconds, write CPU/RAM/frame stats (bench/medal)
 //   TAO.exe --selftest <out.txt>       record, save a clip, read it back with Windows' demuxer, PASS/FAIL
-//   TAO.exe --shrink <in> <out> <bytes> the clip bot: a copy of a clip under Discord's upload limit
-//   TAO.exe --gif <in> <out> <bytes>    the clip bot: a picture or video as a GIF under that size
-//   TAO.exe --card <base>              the clip bot: one stats card (,val ,dl ,ow), asked in base.req, answered in base.json + base.png
+//   TAO.exe --shrink <in> <out> <bytes> /post in Discord: a copy of a clip under Discord's upload limit
 #include "app.h"
 #include "library.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <psapi.h>
 #include <algorithm>
-#include <cstdarg>
 #include <cstdio>
 #include <ctime>
 
-static std::wstring g_dir;
-static std::mutex g_log_m;
-const std::wstring& ExeDir() { return g_dir; }
-
-void Log(const char* fmt, ...) {
-    char msg[1024];
-    va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
-    SYSTEMTIME t; GetLocalTime(&t);
-    std::lock_guard<std::mutex> l(g_log_m);
-    std::wstring path = g_dir + L"\\tone-deaf.log";
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > (4u << 20))  // keep the log small
-        MoveFileExW(path.c_str(), (g_dir + L"\\tone-deaf.old.log").c_str(), MOVEFILE_REPLACE_EXISTING);
-    if (FILE* f = _wfopen(path.c_str(), L"a")) {
-        fprintf(f, "%02d:%02d:%02d.%03d %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, msg);
-        fclose(f);
-    }
-}
+static const std::wstring& g_dir = ExeDir();
 
 static App* g_app = nullptr;
 App& TheApp() { return *g_app; }
@@ -69,7 +49,63 @@ void SetStartup(bool on) {
     } else { RegDeleteValueW(k, L"tone deaf"); RegDeleteValueW(k, L"TAO"); }
     RegCloseKey(k);
 }
+
+// ---- paint, the clip bot, is a program of its own in the folder next door (src/paint.cpp): it starts with Windows by itself, and stays online
+// when tone deaf closes or updates
+std::wstring PaintDir() { return NextDoor(g_dir, L"paint"); }
+int64_t Changed(const std::wstring& f) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    return GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &fa) ? ((int64_t)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime : 0;
+}
+void KeepPaint() {   // the recorder, once a second: paint runs while it's turned on (in its dashboard)
+    static BotConfig c; static int64_t ini_time = -1, next = 0;
+    if (!PaintHere()) return;
+    if (int64_t t = Changed(PaintIni()); t != ini_time) { ini_time = t; c = LoadBot(PaintIni()); }
+    if (!c.on || c.token.empty()) { BotSetStatus(c.on ? L"No token yet: paste the bot's token below." : L"Off"); return; }
+    if (HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, BotName(g_dir, L"").c_str())) {   // it's there, or its installer is busy
+        CloseHandle(m);
+        HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, BotName(g_dir, L".status").c_str());
+        if (auto* t = map ? (const wchar_t*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 512) : nullptr) { BotSetStatus(std::wstring(t, wcsnlen(t, 255))); UnmapViewOfFile(t); }
+        if (map) CloseHandle(map);
+        return;
+    }
+    BotSetStatus(L"Starting...");
+    if ((int64_t)GetTickCount64() < next) return;
+    next = GetTickCount64() + 15000;
+    std::wstring cmd = L"\"" + PaintDir() + L"\\paint.exe\"";
+    STARTUPINFOW si{sizeof si}; PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, PaintDir().c_str(), &si, &pi)) { Log("bot: couldn't start paint (%lu)", GetLastError()); return; }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
+#ifdef TD_SELFTEST
+// tone deaf's side of paint, with a test copy of it next door and a made-up token: it's started, its status comes through, it's started again when
+// it's gone but not while its installer works, and turning it off in Settings closes it.
+std::string BotProcessTest() {
+    if (!PaintHere()) return "there's no paint.exe next door";
+    auto alive = [] { HANDLE m = OpenEventW(SYNCHRONIZE, FALSE, BotName(g_dir, L".paint").c_str()); if (m) CloseHandle(m); return m != nullptr; };
+    auto until = [](int ms, auto&& f) { for (int i = 0; i < ms / 100; i++) { if (f()) return true; Sleep(100); } return false; };
+    auto close = [] { if (HANDLE q = OpenEventW(EVENT_MODIFY_STATE, FALSE, BotName(g_dir, L".paint").c_str())) { SetEvent(q); CloseHandle(q); } };
+    std::string bad;
+    SaveBot(PaintIni(), {true, BotProtectToken(L"MTU4.abc.def"), L""});
+    if (!until(25000, [&] { KeepPaint(); return BotStatus().find(L"token doesn't work") != std::wstring::npos; })) bad = "no word from paint";
+    HANDLE setup = CreateMutexW(nullptr, FALSE, BotName(g_dir, L"").c_str());   // what paint's installer does while it replaces the exe
+    close();
+    if (bad.empty() && !until(5000, [&] { return !alive(); })) bad = "it didn't close for an update";
+    if (bad.empty() && until(17000, [&] { KeepPaint(); return alive(); })) bad = "it was started in the middle of its update";
+    CloseHandle(setup);
+    if (bad.empty() && !until(25000, [&] { KeepPaint(); return alive(); })) bad = "it wasn't started again";
+    SaveBot(PaintIni(), {});
+    if (bad.empty() && !until(8000, [&] { KeepPaint(); return !alive(); })) bad = "it didn't stop when it was turned off";
+    close();
+    DeleteFileW(PaintIni().c_str());
+    return bad;
+}
+#endif
 }  // namespace
+
+bool PaintHere() { return GetFileAttributesW((PaintDir() + L"\\paint.exe").c_str()) != INVALID_FILE_ATTRIBUTES; }
+std::wstring PaintIni() { return PaintDir() + L"\\paint.ini"; }
+std::wstring ToneDeafDir() { return g_dir; }
 
 // ---------------------------------------------------------------- engine
 
@@ -458,7 +494,7 @@ static LRESULT CALLBACK AppProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_HOTKEY: if (w >= 100) a.OnAction((int)w - 100, true); return 0;
     case kActionMsg: a.OnAction((int)w, l != 0); return 0;
-    case kShowMsg: OpenMainWindow(); return 0;
+    case kShowMsg: OpenMainWindow((int)w - 1); return 0;   // 0 = the page it was on
     case WM_COPYDATA: return LinkReceive(a, w, l);
     case kUiExitMsg: LinkUiExited(a); return 0;
     case kDoneMsg: { std::unique_ptr<std::function<void()>> f((std::function<void()>*)l); (*f)(); return 0; }
@@ -513,13 +549,13 @@ static LRESULT CALLBACK AppProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             {   // Discord profile: what TAO is doing, and since when (sent only when it changes)
                 static DiscordState last; static int64_t since = _time64(nullptr);
                 DiscordState ds;
-                ds.on = a.s.discord_rpc; ds.show_game = a.s.discord_game; ds.url = a.s.bot_token.empty() ? kGetUrl : a.s.discord_url;   // only the owner (clip bot token on this PC) changes the button ds.game = a.current_game;
+                ds.on = a.s.discord_rpc; ds.show_game = a.s.discord_game; ds.url = PaintHere() ? a.s.discord_url : kGetUrl;   // only the owner (paint is on this PC) changes the button ds.game = a.current_game;
                 ds.mode = a.rec.Active() ? (a.rec.Paused() ? 2 : 1) : !a.engine_on ? 3 : a.replay_paused ? 2 : 0;
                 if (ds.mode != last.mode || ds.game != last.game) since = _time64(nullptr);
                 ds.since = since; last = ds;
                 DiscordUpdate(ds);
-                RelayUpdate(a.s.post_clips && a.s.bot_token.empty());   // a friend's PC: answers its own person's /p
-                BotUpdate(a.s.bot, a.s.bot_token, a.s.val_key);   // the clip bot: starts/stops when its settings change
+                RelayUpdate(a.s.post_clips && !PaintHere());   // a friend's PC: answers its own person's /p and /val shop
+                KeepPaint();
             }
             if (a.rec.Active() || a.overlay_visible) OverlayUpdate();
             LinkPublish(a);
@@ -565,6 +601,7 @@ static int Bench(App& a, int seconds, const std::wstring& out) {
 
 int SelfTest(App& a, const std::wstring& out);  // src/selftest.cpp
 int LibraryTest(const std::wstring& out);
+int EncoderTest(App& a, int restarts, int display, const std::wstring& codec);
 
 // ---------------------------------------------------------------- entry
 
@@ -620,8 +657,6 @@ static int RunWindowProcess(App& app, HINSTANCE inst, const wchar_t* inst_name, 
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
-    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    g_dir = exe; g_dir.resize(g_dir.find_last_of(L'\\'));
     // 0.2.1 renamed the files: an older tao.ini / tao.log next to the exe carries over
     for (auto [from, to] : {std::pair{L"\\tao.ini", L"\\tone-deaf.ini"}, std::pair{L"\\tao.log", L"\\tone-deaf.log"}})
         if (GetFileAttributesW((g_dir + to).c_str()) == INVALID_FILE_ATTRIBUTES) MoveFileW((g_dir + from).c_str(), (g_dir + to).c_str());
@@ -641,11 +676,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 
     // One TAO per folder (a portable copy elsewhere is its own install with its own settings).
-    uint64_t h = 1469598103934665603ull; for (wchar_t c : g_dir) { h ^= towlower(c); h *= 1099511628211ull; }
-    wchar_t inst_name[64]; swprintf(inst_name, 64, L"TAO.%08llx", (unsigned long long)(h & 0xffffffffull));
+    const std::wstring copy = CopyName(g_dir);
+    const wchar_t* inst_name = copy.c_str();
+    if (mode == L"--bot") return 0;   // the start-up entry from when the bot was in here (0.3.15 to 0.3.17): paint removes it when it has moved out
+#ifdef TD_SELFTEST
+    if (mode == L"--selftest-botprocess" && argc > 2) {   // records nothing
+        std::string bad = BotProcessTest();
+        if (FILE* f = _wfopen(argv[2], L"wb")) { fprintf(f, "%s\n", bad.empty() ? "PASS" : ("FAIL " + bad).c_str()); fclose(f); }
+        return bad.empty() ? 0 : 1;
+    }
+#endif
     HANDLE single = nullptr;
     if (interactive) {
-        single = CreateMutexW(nullptr, TRUE, (std::wstring(L"Local\\") + inst_name).c_str());
+        single = CreateMutexW(nullptr, TRUE, (L"Local\\" + copy).c_str());
         if (GetLastError() == ERROR_ALREADY_EXISTS) {  // already running: bring its window up instead
             if (HWND other = FindWindowW(L"TAO", inst_name)) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(other, kShowMsg, 0, 0); }
             return 0;
@@ -655,23 +698,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     MFStartup(MF_VERSION);
     Log("TAO starting (%ls)", mode.empty() ? L"window" : mode.c_str());
-    if (mode == L"--shrink" && argc > 4) {   // the clip bot: a copy of a clip under Discord's upload limit, then exit
+    if (mode == L"--riot" || (mode == L"--card" && argc > 2)) {   // /val shop in Discord, for this PC's person: sign in to Riot once, and their shop as a picture (src/bot.cpp, MyShop). Then exit
+        int rc = mode == L"--riot" ? BotRiotSignIn() : BotCard(argv[2], L"");
+        MFShutdown();
+        return rc;
+    }
+    if (mode == L"--shrink" && argc > 4) {   // /post in Discord: a copy of a clip under Discord's upload limit, then exit
         int rc = ShrinkClip(argv[2], argv[3], _wtof(argv[4]));
-        MFShutdown();
-        return rc;
-    }
-    if (mode == L"--gif" && argc > 4) {   // the clip bot: a picture or video as a GIF, then exit
-        int rc = MakeGif(argv[2], argv[3], _wtof(argv[4]));
-        MFShutdown();
-        return rc;
-    }
-    if (mode == L"--riot") {   // the clip bot: sign in to Riot once, for the user's own Valorant shop, then exit
-        int rc = BotRiotSignIn();
-        MFShutdown();
-        return rc;
-    }
-    if (mode == L"--card" && argc > 2) {   // the clip bot: look up and draw one stats card, then exit
-        int rc = BotCard(argv[2], LoadSettings(g_dir + L"\\tone-deaf.ini").val_key);
         MFShutdown();
         return rc;
     }
@@ -723,6 +756,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 #ifdef TD_SELFTEST
     if (mode == L"--selftest-library" && argc > 2) return LibraryTest(argv[2]);   // folders + auto-delete only: records nothing
+    if (mode == L"--selftest-encoder" && argc > 2) return EncoderTest(app, _wtoi(argv[2]), argc > 3 ? _wtoi(argv[3]) : 1, argc > 4 ? argv[4] : L"h264");
 #endif
     if (!interactive) {  // headless test modes always record
         app.s.replay = true;

@@ -36,7 +36,14 @@ void Log(const char* fmt, ...);
 // default. On hybrid laptops a device on the other GPU loads a second graphics driver into TAO and wakes that GPU.
 HRESULT CreateDeviceFor(HMONITOR m, UINT flags, ID3D11Device** dev, ID3D11DeviceContext** ctx);
 void LogMem(const std::wstring& what);   // tao.log: private bytes split into replay buffer + everything else (app.cpp)
-const std::wstring& ExeDir();
+const std::wstring& ExeDir();            // the program's own folder (src/log.cpp)
+void LogName(const wchar_t* name);       // the log next to it: tone-deaf.log unless this says otherwise
+// One copy of tone deaf per folder: the start of the names its processes share, made from that folder.
+inline std::wstring CopyName(const std::wstring& dir) {
+    uint64_t h = 1469598103934665603ull; for (wchar_t c : dir) { h ^= towlower(c); h *= 1099511628211ull; }
+    wchar_t n[32]; swprintf(n, 32, L"TAO.%08llx", (unsigned long long)(h & 0xffffffffull)); return n;
+}
+inline std::wstring NextDoor(const std::wstring& dir, const wchar_t* name) { return dir.substr(0, dir.find_last_of(L'\\') + 1) + name; }   // another folder beside this one
 constexpr UINT kTellMsg = WM_APP + 3;  // engine -> tray: lParam = new std::pair<title, text> for a notification
 #define HR(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) { Log("%s:%d %s -> 0x%08lx", __FILE__, __LINE__, #x, (unsigned long)hr_); return hr_; } } while (0)
 
@@ -133,36 +140,56 @@ bool DiscordRunning();                         // the Discord app is open on thi
 std::string DiscordActivityJson(const DiscordState& s);   // what goes to Discord ("null" = clear)
 const char* DiscordAppId();                    // the tao app in the Discord Developer Portal (presence + clip bot)
 std::vector<std::string> DiscordLocalUsers();  // Discord accounts that have been signed in to the Discord app on this PC, the latest last
+std::wstring ToneDeafDir();                    // tone deaf's folder, where that list is (app.cpp, paint.cpp)
+void DiscordStatusElsewhere(bool on);          // paint: the recorder shows the status, so it learns who's signed in
 bool DiscordProbeUser();                       // ask the Discord app on this PC who's signed in (false: Discord isn't open)
 
-// Clip bot (src/bot.cpp): the user's own Discord bot posts their clips (",p name" / "/p name"). Runs in the recorder
-// while it's on. The token is kept DPAPI-encrypted in tao.ini: only this Windows user on this PC can read it.
+// Clip bot (src/bot.cpp, src/bot_server.h): the user's own Discord bot posts their clips (",clip name" / "/post name") and runs their
+// server. It's a program of its own, paint.exe (src/paint.cpp), in the folder next to tone deaf's, so updating one never closes the other. All they
+// have in common is here: paint.ini (Settings > Discord writes it, paint reads it again within 2 s), the names below, and the source files.
+// The token is kept DPAPI-encrypted: only this Windows user on this PC can read it. Everything named Relay is tone deaf's, on everyone else's PC.
+struct BotConfig { bool on = false; std::wstring token, val_key; };   // val_key: HenrikDev API key for ,val. Both encrypted ("dpapi:...")
+BotConfig LoadBot(const std::wstring& ini);
+void SaveBot(const std::wstring& ini, const BotConfig& c);
+// "": the lock (who holds it is the bot), ".status": its line for Settings, ".paint": set it and paint closes, ".quit": the same for the bot inside 0.3.15 to 0.3.17
+inline std::wstring BotName(const std::wstring& tone_deaf_dir, const wchar_t* what) { return L"Local\\" + CopyName(tone_deaf_dir) + L".bot" + what; }
+// paint's dashboard (src/dash.cpp) is another process: it asks the bot over this pipe, one JSON question and answer at a time.
+inline std::wstring BotPipe(const std::wstring& tone_deaf_dir) { return L"\\\\.\\pipe\\" + CopyName(tone_deaf_dir) + L".bot.dash"; }
+inline std::wstring DashClass(const std::wstring& paint_dir) { return L"paint.dash." + CopyName(paint_dir); }   // its window, for finding it again and for the installer
+void BotServe(const std::wstring& pipe);                   // answers there until the process ends
+std::string BotDash(const std::string& request);
+int Dashboard();                                            // paint.exe --dashboard
+std::string DashTest(const std::wstring& pictures);         // test copies only; "" = passed
 void BotUpdate(bool on, const std::wstring& token_blob, const std::wstring& valorant_key_blob);   // cheap when nothing changed
 void RelayUpdate(bool on);                                  // everyone else's PC: answer this person's /p from the clips here
 bool BotRelayOk(const std::string& message_json, const std::string& me);   // Discord's copy of a /p: typed by me, and not answered yet
 std::wstring BotStatus();                                   // one line for Settings > Discord
-std::wstring BotProtectToken(const std::wstring& token);    // -> what goes in tao.ini ("" on failure)
+bool BotOnline();
+void BotSetStatus(const std::wstring& s);                   // the recorder: what paint says
+std::wstring BotProtectToken(const std::wstring& token);    // -> what goes in paint.ini ("" on failure)
 std::string BotUnprotectToken(const std::wstring& blob);
-int ShrinkClip(const std::wstring& in, const std::wstring& out, double limit_bytes);   // TAO.exe --shrink; 0 = done
-int MakeGif(const std::wstring& in, const std::wstring& out, double limit_bytes);      // tone-deaf.exe --gif (src/editor.cpp); 0 = done
-int BotRiotSignIn();                                                                   // tone-deaf.exe --riot: Riot's sign-in page in a window; 0 = signed in
+int ShrinkClip(const std::wstring& in, const std::wstring& out, double limit_bytes);   // tone-deaf.exe or paint.exe --shrink; 0 = done
+int MakeGif(const std::wstring& in, const std::wstring& out, double limit_bytes);      // paint.exe --gif (src/editor.cpp); 0 = done
+int MakeArt(int theme, const std::wstring& out, double limit_bytes);                   // paint.exe --art (src/editor.cpp): a startup animation as a GIF; 0 = done
+struct AsciiArt { int cols = 0, rows = 0, frames = 0; std::vector<uint32_t> pal; wchar_t glyph[16]{}; std::vector<uint8_t> raw; const uint8_t* data = nullptr; };   // data: per frame cols*rows glyphs, then as many colours
+bool LoadArt(int theme, AsciiArt* o);                                                  // src/image.cpp: 0 flowers, 1 koi, 2 eye
+int BotRiotSignIn();                                                                   // paint.exe --riot: Riot's sign-in page in a window; 0 = signed in
 bool WebSignInHere();                                                                  // src/webview.cpp: this PC has the browser for it
 std::wstring WebSignIn(const std::wstring& url, const std::wstring& done, const std::wstring& profile, const wchar_t* title, DWORD ms);
 struct BotCmd { std::wstring name, arg; };
 bool BotParse(const std::wstring& text, BotCmd* out);       // ",p clutch" -> {p, clutch}
 int BotScore(const std::wstring& name, const std::wstring& query);   // 0 = no match, higher = better
 bool BotReadInteraction(const std::string& json, std::wstring* user, BotCmd* c);   // a / command's user and command
-std::string BotClipCard(const std::wstring& name, const std::wstring& game, double dur, int height, int fps, int64_t mtime);   // self-test: a clip post's parts, "flags|title|video|details"
 bool BotValId(const std::wstring& arg, std::wstring* name, std::wstring* tag, std::wstring* view);   // ,val [profile|match] "name#tag"
 std::wstring BotValLine(const std::string& match_json, const std::string& puuid);   // one Valorant match as one line
 bool BotDlId(const std::wstring& arg, std::wstring* who, std::wstring* view);       // ,dl [profile|match] "Steam name, ID or link"
 bool BotOwId(const std::wstring& arg, std::wstring* who, std::wstring* view);       // ,ow [profile|comp|heroes] "BattleTag, Steam name, ID or link"
 std::wstring BotDlLine(const std::string& history_json);                            // the newest Deadlock match as one line
-constexpr unsigned long long kBotRights = 268692496;   // what the bot asks for when it's added: see channels, send, embed links, attach files, read history, manage messages, channels and roles, and ping any role (,ping)
+constexpr unsigned long long kBotRights = 1099798146206;   // what the bot asks for when it's added: Administrator (8), and by name, should someone untick that: see channels, send, embed links, attach files, read history, manage messages, channels and roles, ping any role (,ping), kick, ban, time out, move people between voice channels, and the audit log (who added it)
 int BotPurgeCount(const std::wstring& arg);                                         // ,purge [1-500]: how many, 0 = not a number
 bool BotBulkOk(const std::string& id, const std::string& now_id);                   // a message new enough for Discord to delete in bulk
 std::string BotServerTest();                                                        // self-test: ,purge ,remove ,ping ,gif on a pretend Discord; "" = passed
-int BotCard(const std::wstring& base, const std::wstring& valorant_key_blob);       // tone-deaf.exe --card; 0 = done
+int BotCard(const std::wstring& base, const std::wstring& valorant_key_blob);       // paint.exe --card; 0 = done
 
 inline const wchar_t* kGetUrl = L"https://github.com/soui1l/tone-deaf";   // the Discord "get" button for everyone but the owner
 inline int ThemeIconRes(int theme) { return theme >= 0 && theme < 3 ? 11 + theme : 1; }   // icon resource for an ASCII theme (1 = the app icon)
@@ -202,7 +229,6 @@ struct Settings {
     int ui_theme = 0;                   // ASCII theme: 0 flowers, 1 koi, 2 eye, 3 custom (your accent, tone and background)
     int ui_rev = 0;                     // 2 = settings already moved to the tone deaf look (0.2 UI)
     int library_layout = 0;             // 0 grid, 1 list
-    bool sidebar_hover = false;         // the icon sidebar slides open with page names when the mouse is over it
     bool bg_gradient = false;
     bool bg_picture = false;            // background picture (copied next to TAO.exe), blurred and dimmed like frosted glass
     std::wstring bg_image;
@@ -218,9 +244,6 @@ struct Settings {
     // Discord: "TAO" on the user's Discord profile (only via the Discord app on this PC); optional download button
     bool discord_rpc = true, discord_game = true;
     std::wstring discord_url = kGetUrl;   // the "use tone deaf" button
-    bool bot = false;                   // clip bot (Settings > Discord)
-    std::wstring bot_token;             // DPAPI-encrypted ("dpapi:...")
-    std::wstring val_key;               // HenrikDev API key for ,val, DPAPI-encrypted like the token
     bool post_clips = true;             // /p in Discord posts this PC's clips, for the account signed in here (not on the bot owner's PC: the bot does it)
     // hotkeys: action key -> combo ("" = off)
     std::vector<std::pair<std::wstring, std::wstring>> hotkeys;
@@ -252,6 +275,7 @@ struct Stats {
     std::atomic<bool> window{false};  // true while recording one window (Windows.Graphics.Capture)
 };
 
+#ifdef _WIN32   // the rest is the recorder: not in the Linux copy of the bot (src/server)
 #include "hook_shared.h"
 DWORD FindGame(const std::vector<std::wstring>& games, std::wstring* name, std::wstring* path);
 const wchar_t* AntiCheat(const std::wstring& name, const std::wstring& path);  // why hooking is refused, or nullptr
@@ -348,7 +372,7 @@ private:
     ComPtr<IMFTransform> mft_;
     ComPtr<IMFMediaEventGenerator> events_;
     DWORD in_id_ = 0, out_id_ = 0;
-    int credits_ = 0;
+    int credits_ = 0, in_flight_ = 0;   // frames the encoder asked for, and frames inside it (hardware encoders)
     bool provides_samples_ = true, have_header_ = false;
     DXGI_OUTPUT_DESC out_desc_{};
     // game capture
@@ -415,3 +439,4 @@ std::vector<std::pair<std::wstring, std::wstring>> ListAudioDevices(bool capture
 std::vector<std::wstring> ListDisplays();   // "2560 x 1440 (main)", numbered 1.. in the engine's order
 HRESULT SaveClip(const std::wstring& path, Track& video, std::vector<Track*> audio, int seconds, int64_t* base_out = nullptr);
 HRESULT ProbeClip(const std::wstring& path, double* seconds, int* video_frames, int* audio_streams);
+#endif

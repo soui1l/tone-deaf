@@ -74,15 +74,16 @@ static void ShownSize(IMFMediaType* t, UINT32* w, UINT32* h) {
 class VReader {
 public:
     ~VReader() { if (r_) { cur_smp_.Reset(); next_smp_.Reset(); r_.Reset(); GiveBack(dev_.Get()); } }
-    bool Open(const std::wstring& path, int want_w) {
-        path_ = path;
+    bool Open(const std::wstring& path, int want_w, bool raw = false) {   // raw: for Frame, not At: the frames stay on the graphics card, as the encoder wants them
+        path_ = path; raw_ = raw;
         if (!dev_) DecodeDevice(&dev_, &mgr_);
         ComPtr<IMFAttributes> a; MFCreateAttributes(&a, 4);
         a->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
         a->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
         if (InOrder(path)) a->SetUINT32(MF_LOW_LATENCY, TRUE);   // no spare frames for putting them in order: about 30 MB less at 1080p 90 fps
-        if (mgr_) a->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, mgr_.Get());
+        if (mgr_) a->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, mgr_.Get()); else if (raw) return false;
         if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), a.Get(), &r_))) {
+            if (raw) return false;
             a->DeleteItem(MF_SOURCE_READER_D3D_MANAGER);   // some drivers: fall back to software decode
             if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), a.Get(), &r_))) return false;
         }
@@ -92,15 +93,17 @@ public:
         if (FAILED(r_->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &nt))) return false;
         UINT32 w = 0, h = 0, fn = 60, fd = 1;
         ShownSize(nt.Get(), &w, &h);
+        if (raw && MFGetAttributeUINT32(nt.Get(), MF_MT_VIDEO_ROTATION, 0)) return false;
         MFGetAttributeRatio(nt.Get(), MF_MT_FRAME_RATE, &fn, &fd);
         fps_ = fd ? (double)fn / fd : 60;
         src_w_ = (int)w; src_h_ = (int)h;
         int ow = (int)w, oh = (int)h;
         if (want_w > 0 && want_w < ow) { oh = (int)((int64_t)h * want_w / w) & ~1; ow = want_w & ~1; }
         ComPtr<IMFMediaType> t; MFCreateMediaType(&t);
-        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); t->SetGUID(MF_MT_SUBTYPE, raw ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
         MFSetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, ow, oh);
         if (FAILED(r_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, t.Get()))) {
+            if (raw) return false;
             MFSetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, w, h);   // scaling not offered: native size, scaled when drawn
             if (FAILED(r_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, t.Get()))) return false;
             ow = (int)w; oh = (int)h;
@@ -112,20 +115,15 @@ public:
     // Frame shown at source time s (seconds). Decodes forward; seeks if s jumped back or far ahead.
     bool At(double s, std::vector<uint8_t>* out) {
         if (!r_) return false;
-        pos_ = -1; going_ = false;   // (the filmstrip has to find its place again)
-        double fdur = 1.0 / fps_;
-        if (cur_pts_ < 0 || s < cur_pts_ - fdur * 0.5 || s > cur_pts_ + 1.5) Seek(s);
-        while (!eos_) {
-            if (next_pts_ < 0 && !ReadOne()) break;
-            if (next_pts_ > s + fdur * 0.5) break;           // next frame is in the future: keep the current one
-            cur_smp_ = std::move(next_smp_); cur_pts_ = next_pts_; next_pts_ = -1;
-        }
-        if (cur_pts_ < 0 && next_pts_ >= 0) { cur_smp_ = std::move(next_smp_); cur_pts_ = next_pts_; next_pts_ = -1; }
+        Go(s);
         if (cur_smp_) Fetch(cur_smp_, &cur_);            // only the frame that is shown (a 90 fps clip has 30 a second that aren't)
         if (cur_.empty()) return false;
         *out = cur_;
         return true;
     }
+    // The same after a raw Open: the decoded frame itself. Null: there is none, or the picture's size changes partway.
+    IMFSample* Frame(double s) { if (r_) Go(s); return resized_ ? nullptr : cur_smp_.Get(); }
+    bool Type(ComPtr<IMFMediaType>* t) { return r_ && SUCCEEDED(r_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, t->ReleaseAndGetAddressOf())); }
     // For the filmstrip: works toward a frame at most `off` seconds before s (or just after it), a few frames a call, so the
     // player can answer a click in between. 1: got it, 0: call again, -1: there is none. A seek starts at the key frame before
     // s; in a clip with few of those (an export) that would go over the same stretch every time, so then it reads on instead.
@@ -148,6 +146,17 @@ public:
     int SrcH() const { return src_h_; }
     double Fps() const { return fps_; }
 private:
+    void Go(double s) {   // on to the frame shown at s
+        pos_ = -1; going_ = false;   // (the filmstrip has to find its place again)
+        double fdur = 1.0 / fps_;
+        if (cur_pts_ < 0 || s < cur_pts_ - fdur * 0.5 || s > cur_pts_ + 1.5) Seek(s);
+        while (!eos_) {
+            if (next_pts_ < 0 && !ReadOne()) break;
+            if (next_pts_ > s + fdur * 0.5) break;           // next frame is in the future: keep the current one
+            cur_smp_ = std::move(next_smp_); cur_pts_ = next_pts_; next_pts_ = -1;
+        }
+        if (cur_pts_ < 0 && next_pts_ >= 0) { cur_smp_ = std::move(next_smp_); cur_pts_ = next_pts_; next_pts_ = -1; }
+    }
     void Seek(double s) {
         PROPVARIANT pv; PropVariantInit(&pv); pv.vt = VT_I8; pv.hVal.QuadPart = (LONGLONG)(std::max(0.0, s) * 1e7);
         r_->SetCurrentPosition(GUID_NULL, pv);
@@ -159,13 +168,16 @@ private:
             if (FAILED(r_->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &fl, &ts, &smp))) { eos_ = true; return false; }
             if (fl & MF_SOURCE_READERF_ENDOFSTREAM) { eos_ = true; return false; }
             if (fl & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
-                if (cur_smp_) Fetch(cur_smp_, &cur_);   // still the old size
+                if (cur_smp_ && !raw_) Fetch(cur_smp_, &cur_);   // still the old size
                 ComPtr<IMFMediaType> ct; r_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &ct);
-                UINT32 w, h; if (ct && SUCCEEDED(MFGetAttributeSize(ct.Get(), MF_MT_FRAME_SIZE, &w, &h))) { w_ = (int)w; h_ = (int)h; }
+                UINT32 w, h; if (ct && SUCCEEDED(MFGetAttributeSize(ct.Get(), MF_MT_FRAME_SIZE, &w, &h))) {
+                    if (raw_) resized_ |= (int)w < w_ || (int)h < h_ || (int)w > w_ + 15 || (int)h > h_ + 15;   // (a 1080p frame may come with 8 spare lines at the bottom)
+                    else { w_ = (int)w; h_ = (int)h; }
+                }
             }
             if (!smp) continue;
             ComPtr<IMFMediaBuffer> b; BYTE* d; DWORD len;   // now and then wait for the graphics card, or frames pile up in memory (+80 MB)
-            if (++unfetched_ % 4 == 0 && SUCCEEDED(smp->GetBufferByIndex(0, &b)) && SUCCEEDED(b->Lock(&d, nullptr, &len))) b->Unlock();
+            if (!raw_ && ++unfetched_ % 4 == 0 && SUCCEEDED(smp->GetBufferByIndex(0, &b)) && SUCCEEDED(b->Lock(&d, nullptr, &len))) b->Unlock();
             next_smp_ = std::move(smp); next_pts_ = ts / 1e7;
             return true;
         }
@@ -197,7 +209,7 @@ private:
     ComPtr<IMFSample> cur_smp_, next_smp_;   // decoded, picture not fetched yet
     double cur_pts_ = -1, next_pts_ = -1, fps_ = 60;
     int w_ = 0, h_ = 0, src_w_ = 0, src_h_ = 0;
-    bool eos_ = false;
+    bool eos_ = false, raw_ = false, resized_ = false;
     double pos_ = -1; bool hop_ = true, going_ = false;   // Near: where it is, whether seeking pays, whether it's on its way to a frame
     unsigned unfetched_ = 0;
 };
@@ -449,9 +461,10 @@ bool ProbeSource(const std::wstring& path, SourceInfo* o) {
 
 // ============================================================ GIFs (the clip bot's ,gif)
 
-// Writes `frames` pictures (0: `still`) as one GIF that loops, `cs` hundredths of a second each. Stops early once it's over
+// Writes `frames` pictures (0: `still`) as one GIF that loops, `cs` hundredths of a second each (`next` makes a picture, and may
+// change how long that one stays). Stops early once it's over
 // `limit`: *at is then the share that fitted.
-static HRESULT WriteGif(IWICImagingFactory* f, const std::wstring& out, IWICBitmapSource* still, VReader* v, int frames, int cs, double limit, double* at) {
+static HRESULT WriteGif(IWICImagingFactory* f, const std::wstring& out, IWICBitmapSource* still, const std::function<HRESULT(int, int*, ComPtr<IWICBitmapSource>*)>& next, int frames, int cs, double limit, double* at) {
     ComPtr<IWICStream> st; ComPtr<IWICBitmapEncoder> enc; ComPtr<IWICMetadataQueryWriter> q;
     HR(f->CreateStream(&st)); HR(st->InitializeFromFilename(out.c_str(), GENERIC_WRITE));
     HR(f->CreateEncoder(GUID_ContainerFormatGif, nullptr, &enc)); HR(enc->Initialize(st.Get(), WICBitmapEncoderNoCache));
@@ -462,27 +475,25 @@ static HRESULT WriteGif(IWICImagingFactory* f, const std::wstring& out, IWICBitm
         pv.vt = VT_UI1 | VT_VECTOR; pv.caub = {sizeof app, app}; HR(q->SetMetadataByName(L"/appext/Application", &pv));
         pv.caub = {sizeof data, data}; HR(q->SetMetadataByName(L"/appext/Data", &pv));
     }
-    std::vector<uint8_t> px;
     for (int i = 0; i < std::max(1, frames); i++) {
         ComPtr<IWICBitmapSource> src = still;
-        if (!still) {
-            if (!v->At(i * cs / 100.0, &px)) return E_FAIL;
-            ComPtr<IWICBitmap> bmp;
-            HR(f->CreateBitmapFromMemory(v->W(), v->H(), GUID_WICPixelFormat32bppBGR, v->W() * 4, (UINT)px.size(), px.data(), &bmp));
-            src = bmp;
-        }
+        int stay = cs;
+        if (!still) HR(next(i, &stay, &src));
         UINT w, h, n = 0; HR(src->GetSize(&w, &h));
+        WICPixelFormatGUID of; HR(src->GetPixelFormat(&of));
+        const bool clear = of == GUID_WICPixelFormat32bppBGRA;   // it can have see-through parts, which stay see-through
         ComPtr<IWICPalette> pal; HR(f->CreatePalette(&pal));
-        HR(pal->InitializeFromBitmap(src.Get(), 256, still != nullptr));
+        HR(pal->InitializeFromBitmap(src.Get(), 256, clear));
         ComPtr<IWICFormatConverter> cv; HR(f->CreateFormatConverter(&cv));
         HR(cv->Initialize(src.Get(), GUID_WICPixelFormat8bppIndexed, still ? WICBitmapDitherTypeErrorDiffusion : WICBitmapDitherTypeNone, pal.Get(), 50, WICBitmapPaletteTypeCustom));   // dithering a video makes it a lot bigger
         ComPtr<IWICBitmapFrameEncode> fr; ComPtr<IWICMetadataQueryWriter> fq;
         HR(enc->CreateNewFrame(&fr, nullptr)); HR(fr->Initialize(nullptr)); HR(fr->SetSize(w, h));
         WICPixelFormatGUID pf = GUID_WICPixelFormat8bppIndexed; HR(fr->SetPixelFormat(&pf)); HR(fr->SetPalette(pal.Get()));
         HR(fr->GetMetadataQueryWriter(&fq));
-        pv.vt = VT_UI2; pv.uiVal = (USHORT)cs; HR(fq->SetMetadataByName(L"/grctlext/Delay", &pv));
+        pv.vt = VT_UI2; pv.uiVal = (USHORT)stay; HR(fq->SetMetadataByName(L"/grctlext/Delay", &pv));
+        if (clear && !still) { pv.vt = VT_UI1; pv.bVal = 2; HR(fq->SetMetadataByName(L"/grctlext/Disposal", &pv)); }   // wiped before the next one
         WICColor col[256];
-        if (still && SUCCEEDED(pal->GetColors(256, col, &n))) for (UINT k = 0; k < n; k++) if (!(col[k] >> 24)) {   // see-through parts stay see-through
+        if (clear && SUCCEEDED(pal->GetColors(256, col, &n))) for (UINT k = 0; k < n; k++) if (!(col[k] >> 24)) {
             pv.vt = VT_BOOL; pv.boolVal = VARIANT_TRUE; HR(fq->SetMetadataByName(L"/grctlext/TransparencyFlag", &pv));
             pv.vt = VT_UI1; pv.bVal = (BYTE)k; HR(fq->SetMetadataByName(L"/grctlext/TransparentColorIndex", &pv));
             break;
@@ -514,10 +525,81 @@ int MakeGif(const std::wstring& in, const std::wstring& out, double limit) {
         ComPtr<IWICBitmapScaler> sc; VReader v; double at = 1;
         if (still && (FAILED(f->CreateBitmapScaler(&sc)) || FAILED(sc->Initialize(cv.Get(), w, h, WICBitmapInterpolationModeFant)))) return 3;
         if (!still && !v.Open(in, (int)w)) return 3;
-        HRESULT hr = WriteGif(f.Get(), out, sc.Get(), &v, frames, cs, limit, &at);
+        std::vector<uint8_t> px;
+        auto next = [&](int i, int*, ComPtr<IWICBitmapSource>* o) -> HRESULT {
+            if (!v.At(i * cs / 100.0, &px)) return E_FAIL;
+            ComPtr<IWICBitmap> bmp;
+            HR(f->CreateBitmapFromMemory(v.W(), v.H(), GUID_WICPixelFormat32bppBGR, v.W() * 4, (UINT)px.size(), px.data(), &bmp));
+            *o = bmp;
+            return S_OK;
+        };
+        HRESULT hr = WriteGif(f.Get(), out, sc.Get(), next, frames, cs, limit, &at);
         if (FAILED(hr)) { Log("gif: 0x%08lx", (unsigned long)hr); return 3; }
         if (hr == S_OK && FileTime(out)) return 0;
         scale *= std::clamp(std::sqrt(at) * 0.93, 0.3, 0.93);   // the size goes with the area
+    }
+    return 4;
+}
+
+// tone-deaf.exe --art <0-2> <out>: a startup animation that plays over and over. Its 16 characters are
+// drawn once with GDI and stamped in the colour each place has. Nothing behind them, no empty edges, and it starts once there's something to see.
+int MakeArt(int theme, const std::wstring& out, double limit) {
+    ComPtr<IWICImagingFactory> f; AsciiArt a;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) || !LoadArt(theme, &a)) return 2;
+    struct Box { int l = INT_MAX, t = INT_MAX, r = 0, b = 0; int Area() const { return r > l && b > t ? (r - l) * (b - t) : 0; } };   // in characters
+    auto drawn = [&](int from, int to) {   // where these frames have anything
+        Box o;
+        for (int i = from; i < to; i++) {
+            const uint8_t *gl = a.data + (size_t)i * a.cols * a.rows * 2, *cl = gl + (size_t)a.cols * a.rows;
+            for (int n = 0; n < a.cols * a.rows; n++) {
+                const uint32_t c = gl[n] && cl[n] < a.pal.size() ? a.pal[cl[n]] : 0;
+                if (std::max({c & 255, c >> 8 & 255, c >> 16 & 255}) < 40) continue;
+                o.l = std::min(o.l, n % a.cols); o.r = std::max(o.r, n % a.cols + 1); o.t = std::min(o.t, n / a.cols); o.b = std::max(o.b, n / a.cols + 1);
+            }
+        }
+        return o;
+    };
+    const int whole = drawn(0, a.frames).Area(); int first = 0;
+    if (!whole) return 2;
+    while (first < a.frames - 1 && drawn(first, first + 1).Area() * 4 < whole) first++;
+    const Box box = drawn(first, a.frames);
+    for (int ch = 14; ch >= 6; ch--) {   // smaller characters until it fits
+        const int cw = (ch * 6 + 5) / 10, w = (box.r - box.l) * cw, h = (box.b - box.t) * ch;
+        std::vector<uint8_t> ink(16 * cw * ch);   // how much of each pixel a character covers
+        BITMAPINFO bi{{sizeof(BITMAPINFOHEADER), 16 * cw, -ch, 1, 32, BI_RGB}}; void* bits = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HBITMAP dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HFONT font = CreateFontW(-ch, cw, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, FIXED_PITCH, L"Consolas");
+        if (dib && font) {
+            HGDIOBJ b0 = SelectObject(dc, dib), f0 = SelectObject(dc, font);
+            SetBkColor(dc, 0); SetTextColor(dc, 0xFFFFFF);
+            for (int g = 0; g < 16; g++) { RECT r{g * cw, 0, g * cw + cw, ch}; ExtTextOutW(dc, r.left, 0, ETO_CLIPPED | ETO_OPAQUE, &r, &a.glyph[g], 1, nullptr); }
+            GdiFlush();
+            for (size_t i = 0; i < ink.size(); i++) ink[i] = ((uint8_t*)bits)[i * 4 + 1] & 0xC0;   // four steps: few enough colours for a GIF
+            SelectObject(dc, b0); SelectObject(dc, f0);
+        }
+        if (font) DeleteObject(font);
+        if (dib) DeleteObject(dib);
+        DeleteDC(dc);
+        std::vector<uint32_t> px(w * h);
+        auto next = [&](int i, int* stay, ComPtr<IWICBitmapSource>* o) -> HRESULT {
+            const uint8_t *gl = a.data + (size_t)(first + i) * a.cols * a.rows * 2, *cl = gl + (size_t)a.cols * a.rows;
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                int n = (y / ch + box.t) * a.cols + x / cw + box.l, k = gl[n] ? ink[(y % ch) * 16 * cw + (gl[n] & 15) * cw + x % cw] * 255 / 0xC0 : 0;
+                uint32_t c = a.pal[cl[n] < a.pal.size() ? cl[n] : 0], v = 0;
+                for (int s = 0; s < 24; s += 8) v |= ((0x0e + ((int)(c >> s & 255) - 0x0e) * k / 255) & 255) << s;   // on the bot's own dark background
+                px[y * w + x] = k ? v | 0xFF000000 : 0;
+            }
+            ComPtr<IWICBitmap> bmp;
+            HR(f->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppBGRA, w * 4, (UINT)px.size() * 4, (BYTE*)px.data(), &bmp));
+            *o = bmp;
+            if (theme == 0 && first + i == a.frames - 1) *stay = 200;   // the bouquet in bloom; the koi and the eye just go round
+            return S_OK;
+        };
+        double at = 1;
+        HRESULT hr = WriteGif(f.Get(), out, nullptr, next, a.frames - first, 4, limit, &at);
+        if (FAILED(hr)) { Log("art: 0x%08lx", (unsigned long)hr); return 3; }
+        if (hr == S_OK && FileTime(out)) return 0;
     }
     return 4;
 }
@@ -859,17 +941,28 @@ HRESULT RunExport(const Project& p, ExportSettings s, ExportJob& job) {
     int kbps = s.kbps > 0 ? s.kbps : std::clamp((int)((double)W * H * fps * 0.15 / 1000 * (s.codec == L"hevc" ? 0.6 : 1.0)), 2000, 120000);
 
     // GPU: device + Direct2D target
-    ComPtr<ID3D11Device> dev; ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11Device> dev; ComPtr<ID3D11DeviceContext> ctx; ComPtr<IMFDXGIDeviceManager> mgr;
+    constexpr int kRing = 8;   // the encoder may still read a frame while the next ones are drawn
+    ComPtr<ID3D11Texture2D> tex[kRing]; ComPtr<ID2D1Bitmap1> tgt[kRing];
+    ComPtr<ID2D1DeviceContext> dc; ComPtr<IDWriteFactory> dw;
+    VReader raw; ComPtr<IMFMediaType> rt; ComPtr<IMFVideoSampleAllocatorEx> pool;
+    if (s.direct) {   // the decoder's own device: its frames go straight into the encoder
+        if (!raw.Open(p.segs[0].src, W, true) || !raw.Type(&rt)) return E_FAIL;
+        W = raw.W(); H = raw.H();
+        DecodeDevice(&dev, &mgr); dev->GetImmediateContext(&ctx);
+        HR(MFSetAttributeSize(rt.Get(), MF_MT_FRAME_SIZE, W, H));
+        HR(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&pool))); HR(pool->SetDirectXManager(mgr.Get()));
+        ComPtr<IMFAttributes> pa; MFCreateAttributes(&pa, 1); pa->SetUINT32(MF_SA_D3D11_BINDFLAGS, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+        HR(pool->InitializeSampleAllocatorEx(4, 32, pa.Get(), rt.Get()));   // each frame comes back once the encoder is done with it
+    } else {
     HR(CreateDeviceFor(WindowMonitor(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, &dev, &ctx));
     ComPtr<ID3D10Multithread> mt; if (SUCCEEDED(dev.As(&mt))) mt->SetMultithreadProtected(TRUE);
     ComPtr<IDXGIDevice> dxd; HR(dev.As(&dxd));
     ComPtr<ID2D1Factory1> f2; D2D1_FACTORY_OPTIONS fo{};
     HR(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo, (void**)f2.GetAddressOf()));
     ComPtr<ID2D1Device> d2; HR(f2->CreateDevice(dxd.Get(), &d2));
-    ComPtr<ID2D1DeviceContext> dc; HR(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc));
-    ComPtr<IDWriteFactory> dw; HR(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)dw.GetAddressOf()));
-    constexpr int kRing = 8;   // the encoder may still read a frame while the next ones are drawn
-    ComPtr<ID3D11Texture2D> tex[kRing]; ComPtr<ID2D1Bitmap1> tgt[kRing];
+    HR(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc));
+    HR(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)dw.GetAddressOf()));
     for (int i = 0; i < kRing; i++) {
         D3D11_TEXTURE2D_DESC td{(UINT)W, (UINT)H, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
         HR(dev->CreateTexture2D(&td, nullptr, &tex[i]));
@@ -878,9 +971,9 @@ HRESULT RunExport(const Project& p, ExportSettings s, ExportJob& job) {
         bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
         HR(dc->CreateBitmapFromDxgiSurface(sf.Get(), &bp, &tgt[i]));
     }
+    UINT tok; HR(MFCreateDXGIDeviceManager(&tok, &mgr)); HR(mgr->ResetDevice(dev.Get(), tok));
+    }
     // sink writer: hardware encoder, RGB32 GPU frames in (converted to NV12 on the GPU by Media Foundation)
-    UINT tok; ComPtr<IMFDXGIDeviceManager> mgr;
-    HR(MFCreateDXGIDeviceManager(&tok, &mgr)); HR(mgr->ResetDevice(dev.Get(), tok));
     ComPtr<IMFAttributes> wa; MFCreateAttributes(&wa, 4);
     wa->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, mgr.Get());
     wa->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
@@ -894,9 +987,11 @@ HRESULT RunExport(const Project& p, ExportSettings s, ExportJob& job) {
     vo->SetUINT32(MF_MT_AVG_BITRATE, kbps * 1000); vo->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     MFSetAttributeSize(vo.Get(), MF_MT_FRAME_SIZE, W, H); MFSetAttributeRatio(vo.Get(), MF_MT_FRAME_RATE, fps, 1); MFSetAttributeRatio(vo.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     if (s.codec != L"hevc") vo->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    if (s.direct) for (const GUID& k : {MF_MT_VIDEO_PRIMARIES, MF_MT_TRANSFER_FUNCTION, MF_MT_YUV_MATRIX, MF_MT_VIDEO_NOMINAL_RANGE}) { UINT32 v; if (SUCCEEDED(rt->GetUINT32(k, &v))) vo->SetUINT32(k, v); }   // the colours aren't converted: say which they are
     DWORD vs; HR(w->AddStream(vo.Get(), &vs));
     HR(MFCreateMediaType(&vi));
     vi->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video); vi->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32); vi->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    if (s.direct) { HR(rt->CopyAllItems(vi.Get())); }
     MFSetAttributeSize(vi.Get(), MF_MT_FRAME_SIZE, W, H); MFSetAttributeRatio(vi.Get(), MF_MT_FRAME_RATE, fps, 1); MFSetAttributeRatio(vi.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     HR(w->SetInputMediaType(vs, vi.Get(), nullptr));
     Mixer mixer(p);
@@ -935,6 +1030,20 @@ HRESULT RunExport(const Project& p, ExportSettings s, ExportJob& job) {
     std::vector<uint8_t> pa, pb;
     for (int64_t k = 0; k < frames && !job.cancel; k++) {
         double t = from + (double)k / fps;
+        ComPtr<IMFSample> smp; ComPtr<IMFMediaBuffer> buf;
+        if (s.direct) {   // copied on the graphics card: the decoder has few frames of its own and stops when the encoder keeps them
+            IMFSample* f = raw.Frame(t);
+            if (!f) return E_FAIL;
+            HRESULT ahr;
+            for (int ms = 0; (ahr = pool->AllocateSample(&smp)) == MF_E_SAMPLEALLOCATOR_EMPTY && ms < 5000 && !job.cancel; ms++) Sleep(1);
+            HR(ahr);
+            ComPtr<ID3D11Texture2D> at, to; UINT ai = 0, ti = 0; ComPtr<IMFDXGIBuffer> db;
+            HR(f->GetBufferByIndex(0, &buf)); HR(buf.As(&db)); HR(db->GetResource(IID_PPV_ARGS(&at))); HR(db->GetSubresourceIndex(&ai));
+            HR(smp->GetBufferByIndex(0, &buf)); HR(buf.As(&db)); HR(db->GetResource(IID_PPV_ARGS(&to))); HR(db->GetSubresourceIndex(&ti));
+            const D3D11_BOX all{0, 0, 0, (UINT)W, (UINT)H, 1};
+            ctx->CopySubresourceRegion(to.Get(), ti, 0, 0, 0, at.Get(), ai, &all);
+            ComPtr<IMF2DBuffer> b2; DWORD len = 0; if (SUCCEEDED(buf.As(&b2)) && SUCCEEDED(b2->GetContiguousLength(&len))) buf->SetCurrentLength(len);
+        } else {
         int second = -1; float mix = 0;
         int act = p.Active(t, &second, &mix);
         ID2D1Bitmap* ba = nullptr; ID2D1Bitmap* bb = nullptr; int aw = 0, ah = 0, bw = 0, bh = 0;
@@ -960,10 +1069,11 @@ HRESULT RunExport(const Project& p, ExportSettings s, ExportJob& job) {
         HRESULT dhr = dc->EndDraw();
         dc->SetTarget(nullptr);
         if (FAILED(dhr)) return dhr;
-        ComPtr<IMFMediaBuffer> buf; HR(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex[ri].Get(), 0, FALSE, &buf));
+        HR(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex[ri].Get(), 0, FALSE, &buf));
         ComPtr<IMF2DBuffer> b2; DWORD len = 0;
         if (SUCCEEDED(buf.As(&b2)) && SUCCEEDED(b2->GetContiguousLength(&len))) buf->SetCurrentLength(len);
-        ComPtr<IMFSample> smp; HR(MFCreateSample(&smp)); smp->AddBuffer(buf.Get());
+        HR(MFCreateSample(&smp)); smp->AddBuffer(buf.Get());
+        }
         smp->SetSampleTime(k * frame_dur); smp->SetSampleDuration(frame_dur);
         HR(w->WriteSample(vs, smp.Get()));
         // audio up to the end of this frame

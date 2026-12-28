@@ -58,7 +58,7 @@ std::vector<Bind> Binds(Settings& s) {
         {L"General", L"start_minimized", 'b', &s.start_minimized}, {L"General", L"close_to_tray", 'b', &s.close_to_tray},
         {L"General", L"inactive_minutes", 'i', &s.inactive_min, 0, 600}, {L"General", L"privacy_apps", 's', &s.privacy_apps},
         {L"General", L"accent", 's', &s.accent}, {L"General", L"ui_tone", 'i', &s.ui_tone, 0, 2}, {L"General", L"ui_font", 'i', &s.ui_font, 0, 2}, {L"General", L"ui_round", 'i', &s.ui_round, 0, 1}, {L"General", L"ui_motion", 'i', &s.ui_motion, 0, 2}, {L"General", L"ui_ascii", 'b', &s.ui_ascii}, {L"General", L"ui_splash", 'b', &s.ui_splash}, {L"General", L"ui_rev", 'i', &s.ui_rev, 0, 99}, {L"General", L"ui_theme", 'i', &s.ui_theme, 0, 3}, {L"General", L"hidden_nav", 's', &s.hidden_nav},
-        {L"General", L"library_layout", 'i', &s.library_layout, 0, 1}, {L"General", L"sidebar_hover", 'b', &s.sidebar_hover}, {L"General", L"bg_gradient", 'b', &s.bg_gradient}, {L"General", L"bg_picture", 'b', &s.bg_picture}, {L"General", L"bg_image", 's', &s.bg_image}, {L"General", L"home_banner", 's', &s.home_banner}, {L"General", L"top_bar", 'i', &s.top_style, 0, 2}, {L"General", L"clips_cat", 'i', &s.home_cat, 0, 2},
+        {L"General", L"library_layout", 'i', &s.library_layout, 0, 1}, {L"General", L"bg_gradient", 'b', &s.bg_gradient}, {L"General", L"bg_picture", 'b', &s.bg_picture}, {L"General", L"bg_image", 's', &s.bg_image}, {L"General", L"home_banner", 's', &s.home_banner}, {L"General", L"top_bar", 'i', &s.top_style, 0, 2}, {L"General", L"clips_cat", 'i', &s.home_cat, 0, 2},
         {L"Audio", L"clip_sound", 'b', &s.clip_sound}, {L"Audio", L"clip_sound_vol", 'i', &s.clip_sound_vol, 0, 100},
         {L"Audio", L"clip_sound_file", 's', &s.clip_sound_file}, {L"Overlay", L"clip_popup", 'b', &s.clip_popup},
         {L"Overlay", L"enabled", 'b', &s.overlay}, {L"Overlay", L"position", 'i', &s.overlay_pos, 0, 3},
@@ -70,7 +70,6 @@ std::vector<Bind> Binds(Settings& s) {
         {L"InputOverlay", L"key_color", 's', &s.input.key},
         {L"InputOverlay", L"pressed_color", 's', &s.input.press}, {L"InputOverlay", L"text_color", 's', &s.input.text},
         {L"Discord", L"rich_presence", 'b', &s.discord_rpc}, {L"Discord", L"show_game", 'b', &s.discord_game}, {L"Discord", L"button_link", 's', &s.discord_url},
-        {L"Discord", L"clip_bot", 'b', &s.bot}, {L"Discord", L"clip_bot_token", 's', &s.bot_token}, {L"Discord", L"valorant_key", 's', &s.val_key},
         {L"Discord", L"post_my_clips", 'b', &s.post_clips}
     };
 }
