@@ -191,7 +191,8 @@ bool BotBulkOk(const std::string& id, const std::string& now_id);               
 std::string BotServerTest();                                                        // self-test: ,purge ,remove ,ping ,gif on a pretend Discord; "" = passed
 int BotCard(const std::wstring& base, const std::wstring& valorant_key_blob);       // paint.exe --card; 0 = done
 
-inline const wchar_t* kGetUrl = L"https://github.com/soui1l/tone-deaf";   // the Discord "get" button for everyone but the owner
+inline const wchar_t* kGetUrl = L"https://github.com/soui1l/tone-deaf";
+inline const wchar_t* kShopUrl = L"https://discord.gg/vvkvSj7Ykz";   // the status's "shop" button for everyone but the owner, whose link is a setting
 inline int ThemeIconRes(int theme) { return theme >= 0 && theme < 3 ? 11 + theme : 1; }   // icon resource for an ASCII theme (1 = the app icon)
 
 struct Settings {
@@ -243,7 +244,7 @@ struct Settings {
     InputStyle input;                   // keyboard + mouse in clips
     // Discord: "TAO" on the user's Discord profile (only via the Discord app on this PC); optional download button
     bool discord_rpc = true, discord_game = true;
-    std::wstring discord_url = kGetUrl;   // the "use tone deaf" button
+    std::wstring discord_url = kGetUrl;   // the status's button: "use tone deaf", or "shop" with any other link
     bool post_clips = true;             // /p in Discord posts this PC's clips, for the account signed in here (not on the bot owner's PC: the bot does it)
     // hotkeys: action key -> combo ("" = off)
     std::vector<std::pair<std::wstring, std::wstring>> hotkeys;

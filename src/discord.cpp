@@ -8,7 +8,9 @@
 std::string DiscordActivityJson(const DiscordState& s);
 
 namespace {
-constexpr const char* kAppId = "1583451939943751702";   // the "TAO" application in the Discord Developer Portal
+constexpr const char* kAppId = "1583451939943751702";   // the application in the Discord Developer Portal: its name there is the status's title
+// ponytail: the app's own icon by its link, so a new icon in the portal needs its new link here (the portal's Rich Presence art would do without)
+constexpr const char* kIcon = "https://cdn.discordapp.com/app-icons/1583451939943751702/ecbec7238d254d0718c64ef4c4c5c490.png?size=512";
 
 // Never destroyed: the worker is detached and may still be waiting when the process exits (Discord clears the
 // activity itself when our pid goes away).
@@ -99,6 +101,7 @@ void Worker() {
             G().changed = false;
             want = G().want;
         }
+        if (p.h != INVALID_HANDLE_VALUE && !PeekNamedPipe(p.h, nullptr, 0, nullptr, nullptr, nullptr)) { Log("discord: closed"); p.Close(); have_shown = false; }   // Discord restarted: show it again
         if (have_shown && want == shown && p.h != INVALID_HANDLE_VALUE) continue;
         if (!want.on && p.h == INVALID_HANDLE_VALUE) { shown = want; have_shown = true; continue; }
         int64_t now = GetTickCount64();
@@ -132,9 +135,9 @@ std::string DiscordActivityJson(const DiscordState& s) {
     if (!s.on) return "null";
     std::string a = "{\"details\":\"xoxo\"";   // like the user's card: "xoxo" under the app's name, the timer, the button
     if (s.since > 0) a += ",\"timestamps\":{\"start\":" + std::to_string(s.since * 1000) + "}";   // milliseconds
-    a += ",\"assets\":{\"large_image\":\"tao\",\"large_text\":\"tao: clip your games\"}";
+    a += std::string(",\"assets\":{\"large_image\":\"") + kIcon + "\"}";
     if (s.url.rfind(L"https://", 0) == 0 && s.url.size() < 500 && s.url.find_first_of(L" \"") == std::wstring::npos)
-        a += ",\"buttons\":[{\"label\":\"use tone deaf\",\"url\":" + Json(s.url) + "}]";
+        a += std::string(",\"buttons\":[{\"label\":\"") + (s.url == kGetUrl ? "use tone deaf" : "shop") + "\",\"url\":" + Json(s.url) + "}]";   // a link of its own is the owner's: the shop
     return a + "}";
 }
 

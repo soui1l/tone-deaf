@@ -578,7 +578,7 @@ static LRESULT CALLBACK AppProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             {   // Discord profile: what TAO is doing, and since when (sent only when it changes)
                 static DiscordState last; static int64_t since = _time64(nullptr);
                 DiscordState ds;
-                ds.on = a.s.discord_rpc; ds.show_game = a.s.discord_game; ds.url = PaintHere() ? a.s.discord_url : kGetUrl;   // only the owner (paint is on this PC) changes the button ds.game = a.current_game;
+                ds.on = a.s.discord_rpc; ds.show_game = a.s.discord_game; ds.url = PaintHere() ? a.s.discord_url : kShopUrl;   // only the owner (paint is on this PC) changes the button ds.game = a.current_game;
                 ds.mode = a.rec.Active() ? (a.rec.Paused() ? 2 : 1) : !a.engine_on ? 3 : a.replay_paused ? 2 : 0;
                 if (ds.mode != last.mode || ds.game != last.game) since = _time64(nullptr);
                 ds.since = since; last = ds;

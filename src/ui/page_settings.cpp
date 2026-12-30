@@ -736,11 +736,11 @@ void SettingsPage(Ctx& pc) {
         y = Top(L"Discord", bot ? L"Show tone deaf on your Discord profile."
                                 : L"Show tone deaf on your Discord profile, and post your clips and your Valorant shop in Discord.");
         y = CardBlock(u, x, y, w, [&](float& ry, bool dry) {
-            Rect r = Row(u, x, ry, w, L"Show tone deaf on my Discord profile", DiscordRunning() ? L"Discord is open: your friends see \"tone deaf\" with what it's doing." : L"Discord isn't open right now. tone deaf shows up as soon as it is.", 60);
+            Rect r = Row(u, x, ry, w, L"Show tone deaf on my Discord profile", DiscordRunning() ? L"Discord is open: your friends see your status." : L"Discord isn't open right now. tone deaf shows up as soon as it is.", 60);
             if (!dry) { bool v = d.discord_rpc; if (u.Toggle(Ui::Id(L"dc-on"), r, &v)) { d.discord_rpc = v; Commit(c); } }
             if (bot) {
             Divider(u, x, ry, w);
-            r = Row(u, x, ry, w, L"\"use tone deaf\" button", L"Where it links (a public https:// page). Empty: no button.", 360);
+            r = Row(u, x, ry, w, L"Status button", L"Where it links (a public https:// page). Empty: no button.", 360);
             if (!dry) { std::wstring t = d.discord_url; if (u.TextInput(Ui::Id(L"dc-url"), r, &t, L"https://", true)) { d.discord_url = t; Commit(c); } }
             if (!d.discord_url.empty() && d.discord_url.rfind(L"https://", 0) != 0) {
                 Divider(u, x, ry, w);

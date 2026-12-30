@@ -593,12 +593,15 @@ int SelfTest(App& a, const std::wstring& out) {
     }
 
     {   // --- Discord status text (always; the pipe test below needs Discord closed) ---
-        DiscordState ds; ds.on = true; ds.game = L"Deadlock"; ds.mode = 0; ds.url = L"https://github.com/soui1l/TAO";
+        DiscordState ds; ds.on = true; ds.game = L"Deadlock"; ds.mode = 0; ds.url = kGetUrl;
         std::string j = DiscordActivityJson(ds);
+        ds.url = kShopUrl;
+        std::string shop = DiscordActivityJson(ds);
         ds.url.clear();
         std::string k = DiscordActivityJson(ds);
-        check(j.find("\"details\":\"xoxo\"") != std::string::npos && j.find("\"label\":\"use tone deaf\",\"url\":\"https://github.com/soui1l/TAO\"") != std::string::npos &&
-              k.find("buttons") == std::string::npos && j.find("Deadlock") == std::string::npos, "discord: \"xoxo\" + the use tone deaf button (none without a link)", (double)j.size());
+        check(j.find("\"details\":\"xoxo\"") != std::string::npos && j.find("\"label\":\"use tone deaf\",\"url\":\"https://github.com/soui1l/tone-deaf\"") != std::string::npos &&
+              shop.find("\"label\":\"shop\",\"url\":\"https://discord.gg/vvkvSj7Ykz\"") != std::string::npos &&
+              k.find("buttons") == std::string::npos && j.find("Deadlock") == std::string::npos, "discord: \"xoxo\" + the use tone deaf button (the shop's with a link of its own, none without one)", (double)j.size());
     }
     // --- Discord: handshake + status over the local pipe, against a stand-in for the Discord app (skipped if Discord runs) ---
     if (!DiscordRunning()) {
@@ -623,7 +626,7 @@ int SelfTest(App& a, const std::wstring& out) {
         srv.join();
         CloseHandle(sp);
         check(hello.find("\"client_id\":\"1583451939943751702\"") != std::string::npos, "discord: handshake with TAO's application id", (double)hello.size());
-        check(act.find("\"details\":\"xoxo\"") != std::string::npos && act.find("\"label\":\"use tone deaf\"") != std::string::npos &&
+        check(act.find("\"details\":\"xoxo\"") != std::string::npos && act.find("\"label\":\"shop\"") != std::string::npos &&
               act.find("\"start\":1700000000000") != std::string::npos && act.find("\"url\":\"https://example.com/tao\"") != std::string::npos,
               "discord: status has \"xoxo\", start time and button", (double)act.size());
         auto users = DiscordLocalUsers();
